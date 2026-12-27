@@ -10,6 +10,7 @@ every registered table.
 from .cluster import Cluster as Cluster
 from .cluster import ClusterMember as ClusterMember
 from .conversation_status import ConversationStatus as ConversationStatus
+from .deferred_batch import DeferredBatch as DeferredBatch
 from .knowledge import KnowledgeDocumentRow as KnowledgeDocumentRow
 from .knowledge import KnowledgeTopicRow as KnowledgeTopicRow
 from .md_change_state import MdChangeState as MdChangeState
@@ -21,6 +22,7 @@ __all__ = [
     "Cluster",
     "ClusterMember",
     "ConversationStatus",
+    "DeferredBatch",
     "KnowledgeDocumentRow",
     "KnowledgeTopicRow",
     "MdChangeState",

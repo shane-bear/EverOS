@@ -112,7 +112,13 @@ class MessageItemDTO(BaseModel):
     tool_call_id: str | None = None
 
 
+BatchId = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
 class MemorizeAddRequest(BaseModel):
+    batch_id: BatchId | None = Field(
+        default=None, description="Replay key for deferred single-owner text batches."
+    )
     session_id: str = Field(..., min_length=1, max_length=128)
     app_id: PathSafeId = Field(
         default="default",
@@ -137,11 +143,15 @@ class MemorizeAddRequest(BaseModel):
 
 
 class AddResponseData(BaseModel):
+    batch_id: BatchId | None = None
     message_count: int
     status: Literal["accumulated", "extracted"]
 
 
 class MemorizeFlushRequest(BaseModel):
+    batch_id: BatchId | None = Field(
+        default=None, description="Resume only the matching deferred batch."
+    )
     session_id: str = Field(..., min_length=1, max_length=128)
     app_id: PathSafeId = Field(
         default="default",
@@ -158,6 +168,8 @@ class MemorizeFlushRequest(BaseModel):
 
 
 class FlushResponseData(BaseModel):
+    batch_id: BatchId | None = None
+    episode_count: int | None = None
     status: Literal["extracted", "no_extraction"]
 
 
@@ -171,7 +183,7 @@ class SuccessEnvelope[T](BaseModel):
 # Route ──────────────────────────────────────────────────────────────────────
 
 
-@router.post("/add")
+@router.post("/add", response_model_exclude_none=True)
 async def add_memory(
     req: Annotated[MemorizeAddRequest, ...],
     request: Request,
@@ -184,13 +196,14 @@ async def add_memory(
     return SuccessEnvelope(
         request_id=request_id,
         data=AddResponseData(
+            batch_id=result.batch_id,
             message_count=result.message_count,
             status=result.status,
         ),
     )
 
 
-@router.post("/flush")
+@router.post("/flush", response_model_exclude_none=True)
 async def flush_memory(
     req: Annotated[MemorizeFlushRequest, ...],
     request: Request,
@@ -207,6 +220,7 @@ async def flush_memory(
             "app_id": req.app_id,
             "project_id": req.project_id,
             "messages": [],
+            "batch_id": req.batch_id,
         },
         is_final=True,
     )
@@ -217,5 +231,7 @@ async def flush_memory(
     )
     return SuccessEnvelope(
         request_id=request_id,
-        data=FlushResponseData(status=status),
+        data=FlushResponseData(
+            status=status, batch_id=result.batch_id, episode_count=result.episode_count
+        ),
     )

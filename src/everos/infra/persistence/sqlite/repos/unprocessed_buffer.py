@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from everos.core.persistence.sqlite import RepoBase, session_scope
 
 from ..sqlite_manager import get_session_factory
-from ..tables import UnprocessedBuffer
+from ..tables import DeferredBatch, Memcell, UnprocessedBuffer
 
 
 class _UnprocessedBufferRepo(RepoBase[UnprocessedBuffer]):
@@ -28,6 +28,29 @@ class _UnprocessedBufferRepo(RepoBase[UnprocessedBuffer]):
 
     def _factory_lookup(self) -> async_sessionmaker[AsyncSession]:
         return get_session_factory()
+
+    async def get_batch(
+        self, app_id: str, project_id: str, session_id: str, batch_id: str
+    ) -> DeferredBatch | None:
+        async with session_scope(self._factory) as s:
+            return await s.get(
+                DeferredBatch, (app_id, project_id, session_id, batch_id)
+            )
+
+    async def accept_batch(
+        self, batch: DeferredBatch, rows: list[UnprocessedBuffer]
+    ) -> None:
+        """Insert, never overwrite a different batch with the same key."""
+        async with session_scope(self._factory) as s:
+            s.add(batch)
+            s.add_all(rows)
+            await s.commit()
+
+    async def complete_batch(self, batch: DeferredBatch) -> None:
+        async with session_scope(self._factory) as s:
+            receipt = await s.merge(batch)
+            receipt.completed = True
+            await s.commit()
 
     async def list_for_track(
         self,
@@ -59,6 +82,7 @@ class _UnprocessedBufferRepo(RepoBase[UnprocessedBuffer]):
         *,
         app_id: str = "default",
         project_id: str = "default",
+        staged: tuple[DeferredBatch, list[Memcell]] | None = None,
     ) -> None:
         """Atomically rewrite all rows of (app, project, session, track).
 
@@ -77,6 +101,12 @@ class _UnprocessedBufferRepo(RepoBase[UnprocessedBuffer]):
             )
             if rows:
                 s.add_all(rows)
+            if staged:
+                # The session lock serializes callers. A crash must leave
+                # either the buffer or a complete replay plan, never neither.
+                batch, cells = staged
+                s.add_all(cells)
+                await s.merge(batch)
             await s.commit()
 
 

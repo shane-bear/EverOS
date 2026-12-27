@@ -51,6 +51,7 @@ from .sqlite_manager import get_session_factory as get_session_factory
 from .tables import Cluster as Cluster
 from .tables import ClusterMember as ClusterMember
 from .tables import ConversationStatus as ConversationStatus
+from .tables import DeferredBatch as DeferredBatch
 from .tables import KnowledgeDocumentRow as KnowledgeDocumentRow
 from .tables import KnowledgeTopicRow as KnowledgeTopicRow
 from .tables import MdChangeState as MdChangeState
@@ -63,6 +64,7 @@ __all__ = [
     "Cluster",
     "ClusterMember",
     "ConversationStatus",
+    "DeferredBatch",
     "DocumentListPage",
     "DocumentUpsertPayload",
     "KnowledgeDocumentRow",

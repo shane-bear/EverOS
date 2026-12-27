@@ -23,6 +23,8 @@ resolves the memory-root and reads env vars).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,11 +33,14 @@ from pydantic import BaseModel
 from everos.component.llm import get_llm_client
 from everos.config import load_settings
 from everos.core.context import resolve_request_id
+from everos.core.errors import ConflictError, InfrastructureError, InvalidInputError
 from everos.core.observability.tracing import memory_span
 from everos.core.persistence import MemoryRoot
 from everos.infra.ome.config import OMEConfig
 from everos.infra.ome.engine import OfflineEngine
-from everos.infra.persistence.markdown import EpisodeWriter
+from everos.infra.persistence.markdown import EpisodeReader, EpisodeWriter
+from everos.infra.persistence.sqlite import DeferredBatch, unprocessed_buffer_repo
+from everos.memory import IngestResult
 from everos.memory.extract.ingest import process as ingest_process
 from everos.memory.extract.pipeline import (
     AgentMemoryPipeline,
@@ -52,7 +57,12 @@ from everos.memory.strategies import (
     trigger_profile_clustering,
     trigger_skill_clustering,
 )
-from everos.service._boundary import buffer_messages, prepare_cells
+from everos.service._boundary import (
+    BoundaryOutcome,
+    buffer_batch,
+    buffer_messages,
+    prepare_cells,
+)
 from everos.service._session_lock import get_session_lock
 
 
@@ -61,6 +71,8 @@ class MemorizeResult(BaseModel):
 
     message_count: int
     status: Literal["accumulated", "extracted"]
+    batch_id: str | None = None
+    episode_count: int | None = None
 
 
 # Lazy singletons ────────────────────────────────────────────────────────────
@@ -237,6 +249,100 @@ async def memorize(
                 )
 
 
+async def _accept_batch(
+    ingested: IngestResult,
+    payload: dict[str, Any],
+    batch: DeferredBatch | None,
+) -> MemorizeResult:
+    messages = ingested.messages
+    if (
+        not messages
+        or len({m.sender_id for m in messages}) != 1
+        or ingested.unparsed_non_text_count
+        or any(
+            m.role not in ("user", "assistant")
+            or m.tool_calls
+            or m.tool_call_id
+            or not m.text.strip()
+            for m in messages
+        )
+    ):
+        raise InvalidInputError("Expected a single-owner text batch")
+    digest = hashlib.sha256(
+        json.dumps(payload["messages"], sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if batch is None:
+        batch = DeferredBatch(
+            app_id=ingested.app_id,
+            project_id=ingested.project_id,
+            session_id=ingested.session_id,
+            batch_id=payload["batch_id"],
+            payload_digest=digest,
+            owner_id=messages[0].sender_id,
+            message_count=len(messages),
+        )
+        await buffer_batch(ingested, batch)
+    elif batch.payload_digest != digest:
+        raise ConflictError("Batch already accepted with different messages")
+    return MemorizeResult(
+        status="accumulated", batch_id=batch.batch_id, message_count=batch.message_count
+    )
+
+
+async def _written_cells(batch: DeferredBatch) -> set[str]:
+    """Read the source of truth, including appends made just before a crash."""
+    log = await EpisodeReader(MemoryRoot.resolve()).read_for(
+        batch.owner_id,
+        batch.episode_date,
+        app_id=batch.app_id,
+        project_id=batch.project_id,
+    )
+    written: set[str] = set()
+    for entry in log.entries if log else []:
+        inline = entry.as_structured().inline
+        if (
+            inline.get("owner_id") == batch.owner_id
+            and inline.get("session_id") == batch.session_id
+            and inline.get("parent_type") == "memcell"
+            and inline.get("parent_id")
+        ):
+            written.add(inline["parent_id"])
+    return written
+
+
+async def _finish_batch(
+    ingested: IngestResult,
+    batch: DeferredBatch,
+    boundary: BoundaryOutcome,
+    *,
+    resume: bool,
+    agent: bool,
+) -> None:
+    ids = boundary.memcell_ids
+    if not ids or batch.episode_date is None:
+        raise InfrastructureError("Missing deferred extraction plan")
+    written = await _written_cells(batch) if resume else set()
+    pending = [i for i, mid in enumerate(ids) if mid not in written]
+    # Pipeline-start events are best effort and not part of the receipt.
+    # Never dispatch them again on replay. Run serially under the lock so
+    # no sibling write outlives a failed request.
+    if agent and not resume:
+        await _get_agent_pipeline().run(ingested, cells=boundary.cells, memcell_ids=ids)
+    if pending:
+        await _get_user_pipeline().run(
+            ingested,
+            cells=[boundary.cells[i] for i in pending],
+            memcell_ids=[ids[i] for i in pending],
+            per_cell_all_senders=[boundary.per_cell_all_senders[i] for i in pending],
+            batch_owner=batch.owner_id,
+            episode_date=batch.episode_date,
+            resume=resume,
+        )
+        if not set(ids).issubset(await _written_cells(batch)):
+            raise InfrastructureError("Missing deferred Episodes")
+    await unprocessed_buffer_repo.complete_batch(batch)
+
+
 async def _memorize_locked(
     payload: dict[str, Any],
     *,
@@ -246,7 +352,37 @@ async def _memorize_locked(
     defer_extraction: bool,
 ) -> MemorizeResult:
     """Inner critical section — runs under the per-session lock."""
+    # Reject unsupported media before ingest can request enrichment.
+    if payload.get("batch_id") is not None and any(
+        item["type"] != "text"
+        for message in payload["messages"]
+        if isinstance(message["content"], list)
+        for item in message["content"]
+    ):
+        raise InvalidInputError("Deferred batches support only text")
     ingested = await ingest_process(payload)
+    batch = None
+    if payload.get("batch_id") is not None:
+        batch = await unprocessed_buffer_repo.get_batch(
+            ingested.app_id,
+            ingested.project_id,
+            ingested.session_id,
+            payload["batch_id"],
+        )
+        if defer_extraction and not is_final:
+            return await _accept_batch(ingested, payload, batch)
+        if not is_final or defer_extraction or ingested.messages:
+            raise InvalidInputError("Batch requires deferred add or empty flush")
+        if batch is None:
+            raise ConflictError("Unknown deferred batch")
+        if batch.completed:
+            return MemorizeResult(
+                status="extracted",
+                batch_id=batch.batch_id,
+                episode_count=len(json.loads(batch.cell_ids_json)),
+                message_count=0,
+            )
+    resume = batch is not None and batch.episode_date is not None
     if defer_extraction and not is_final:
         buffered = await buffer_messages(ingested, mode=mode)
         return MemorizeResult(
@@ -266,6 +402,18 @@ async def _memorize_locked(
             prompt_loader=_get_prompt_loader(),
             hard_token_limit=boundary_cfg.hard_token_limit,
             hard_msg_limit=boundary_cfg.hard_msg_limit,
+            batch=batch,
+        )
+
+    if batch:
+        await _finish_batch(
+            ingested, batch, boundary, resume=resume, agent=mode == "agent"
+        )
+        return MemorizeResult(
+            status="extracted",
+            batch_id=batch.batch_id,
+            episode_count=len(boundary.cells),
+            message_count=0,
         )
 
     if not boundary.cells:

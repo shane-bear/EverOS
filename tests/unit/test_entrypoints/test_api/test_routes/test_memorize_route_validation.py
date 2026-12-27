@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from everos.entrypoints.api.routes.memorize import (
     MemorizeAddRequest,
+    MemorizeFlushRequest,
     MessageItemDTO,
 )
 
@@ -88,3 +89,28 @@ def test_add_request_can_defer_extraction() -> None:
     )
 
     assert request.defer_extraction is True
+
+
+@pytest.mark.parametrize("key", ["", "a" * 63, "g" * 64, "A" * 64, "0" * 65])
+def test_batch_key_rejects_invalid_fingerprints(key: str) -> None:
+    with pytest.raises(ValidationError):
+        MemorizeAddRequest(
+            session_id="s",
+            messages=[_message("studio")],
+            batch_id=key,
+            defer_extraction=True,
+        )
+    with pytest.raises(ValidationError):
+        MemorizeFlushRequest(session_id="s", batch_id=key)
+
+
+def test_batch_key_is_optional_and_round_trips() -> None:
+    add = MemorizeAddRequest(
+        session_id="s",
+        messages=[_message("studio")],
+        batch_id="ab" * 32,
+        defer_extraction=True,
+    )
+    flush = MemorizeFlushRequest(session_id=add.session_id, batch_id=add.batch_id)
+    assert add.model_dump()["batch_id"] == flush.model_dump()["batch_id"] == "ab" * 32
+    assert MemorizeFlushRequest(session_id="s").batch_id is None

@@ -41,9 +41,15 @@ from everalgo.types import (
 )
 from everalgo.types import ToolCall as AlgoToolCall
 
-from everos.component.utils.datetime import from_timestamp, to_timestamp_ms
+from everos.component.utils.datetime import (
+    from_timestamp,
+    to_timestamp_ms,
+    today_with_timezone,
+)
+from everos.core.errors import InfrastructureError
 from everos.core.observability.logging import get_logger
 from everos.infra.persistence.sqlite import (
+    DeferredBatch,
     Memcell,
     UnprocessedBuffer,
     conversation_status_repo,
@@ -93,6 +99,45 @@ class BoundaryOutcome(NamedTuple):
     message_count: int
 
 
+async def buffer_batch(ingested: IngestResult, batch: DeferredBatch) -> None:
+    """Keep keyed messages separate from ordinary session flushes."""
+    rows = [
+        _canonical_to_row(m, batch.app_id, batch.project_id) for m in ingested.messages
+    ]
+    for row in rows:
+        row.track = batch.track
+        # Existing message ids use only session, millisecond, and local index.
+        row.message_id = f"{batch.batch_id}:{row.message_id}"
+    await unprocessed_buffer_repo.accept_batch(batch, rows)
+    await _touch_last_message_ts(
+        ingested.session_id, ingested.messages, ingested.app_id, ingested.project_id
+    )
+
+
+async def resume_batch(batch: DeferredBatch) -> BoundaryOutcome:
+    """Use the original cuts and identities, never ask the model to split again."""
+    ids = json.loads(batch.cell_ids_json)
+    rows = await memcell_repo.find_by_ids(ids)
+    if (
+        not rows
+        or len(rows) != len(ids)
+        or any(
+            (r.app_id, r.project_id, r.session_id)
+            != (batch.app_id, batch.project_id, batch.session_id)
+            for r in rows
+        )
+    ):
+        raise InfrastructureError("Missing deferred batch cells")
+    return BoundaryOutcome(
+        cells=[MemCell.model_validate_json(r.payload_json) for r in rows],
+        memcell_ids=ids,
+        per_cell_message_ids=[json.loads(r.message_ids_json) for r in rows],
+        per_cell_all_senders=[json.loads(r.sender_ids_json) for r in rows],
+        status="extracted",
+        message_count=0,
+    )
+
+
 async def buffer_messages(ingested: IngestResult, *, mode: Mode) -> BoundaryOutcome:
     """Durably merge fresh messages into the session buffer without an LLM call.
 
@@ -125,6 +170,7 @@ async def prepare_cells(
     prompt_loader: PromptLoader,
     hard_token_limit: int,
     hard_msg_limit: int,
+    batch: DeferredBatch | None = None,
 ) -> BoundaryOutcome:
     """Run the boundary stage end-to-end and persist tail back to buffer."""
     app_id = ingested.app_id
@@ -133,11 +179,18 @@ async def prepare_cells(
     if not fresh and not is_final:
         return _empty_outcome(status="skipped", message_count=0)
 
+    if batch and batch.episode_date is not None:
+        return await resume_batch(batch)
     buffer_rows = await unprocessed_buffer_repo.list_for_track(
-        ingested.session_id, _TRACK, app_id=app_id, project_id=project_id
+        ingested.session_id,
+        batch.track if batch else _TRACK,
+        app_id=app_id,
+        project_id=project_id,
     )
     buffered = [_row_to_canonical(r) for r in buffer_rows]
     merged = _merge_dedupe_sort(buffered, fresh)
+    if batch and len(merged) != batch.message_count:
+        raise InfrastructureError("Incomplete deferred batch buffer")
     if not merged:
         return _empty_outcome(status="accumulated", message_count=0)
 
@@ -149,6 +202,8 @@ async def prepare_cells(
         return _empty_outcome(status="accumulated", message_count=len(fresh))
 
     if llm_client is None:
+        if batch:
+            raise InfrastructureError("Deferred extraction requires an LLM")
         await _replace_buffer(ingested.session_id, merged, app_id, project_id)
         logger.warning(
             "memorize_no_llm_client",
@@ -167,6 +222,10 @@ async def prepare_cells(
         hard_msg_limit=hard_msg_limit,
     )
 
+    if batch and (
+        not cells or tail or sum(len(cell.items) for cell in cells) != len(merged)
+    ):
+        raise InfrastructureError("Incomplete deferred batch boundary")
     if not cells:
         # boundary returned an empty cells set → roll the merged slice
         # back into the buffer (algo says it's still mid-conversation).
@@ -196,7 +255,19 @@ async def prepare_cells(
         )
         for i, (cell, memcell_id) in enumerate(zip(cells, memcell_ids, strict=True))
     ]
-    await memcell_repo.insert_many(rows)
+    if batch:
+        batch.cell_ids_json = json.dumps(memcell_ids)
+        batch.episode_date = today_with_timezone()
+        await unprocessed_buffer_repo.replace(
+            ingested.session_id,
+            batch.track,
+            [],
+            app_id=app_id,
+            project_id=project_id,
+            staged=(batch, rows),
+        )
+    else:
+        await memcell_repo.insert_many(rows)
 
     last_cell_ts = max((cell.timestamp for cell in cells), default=0)
     if last_cell_ts:
@@ -208,8 +279,9 @@ async def prepare_cells(
             project_id=project_id,
         )
 
-    tail_canonical = _slice_tail(merged, tail)
-    await _replace_buffer(ingested.session_id, tail_canonical, app_id, project_id)
+    if not batch:
+        tail_canonical = _slice_tail(merged, tail)
+        await _replace_buffer(ingested.session_id, tail_canonical, app_id, project_id)
 
     return BoundaryOutcome(
         cells=cells,

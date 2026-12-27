@@ -1573,6 +1573,18 @@
     "schemas": {
       "AddResponseData": {
         "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
           "message_count": {
             "type": "integer",
             "title": "Message Count"
@@ -2331,6 +2343,29 @@
       },
       "FlushResponseData": {
         "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "episode_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode Count"
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -3003,6 +3038,19 @@
       },
       "MemorizeAddRequest": {
         "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id",
+            "description": "Replay key for deferred single-owner text batches."
+          },
           "session_id": {
             "type": "string",
             "maxLength": 128,
@@ -3050,6 +3098,19 @@
       },
       "MemorizeFlushRequest": {
         "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id",
+            "description": "Resume only the matching deferred batch."
+          },
           "session_id": {
             "type": "string",
             "maxLength": 128,

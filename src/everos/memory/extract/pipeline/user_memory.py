@@ -31,6 +31,8 @@ from everos.memory.events import EpisodeExtracted, UserPipelineStarted
 from everos.memory.prompt_slots import PromptLoader
 
 if TYPE_CHECKING:
+    import datetime as dt
+
     from everalgo.llm.protocols import LLMClient
 
     from everos.infra.ome.engine import OfflineEngine
@@ -77,6 +79,10 @@ class UserMemoryPipeline:
         cells: list[AlgoMemCell],
         memcell_ids: list[str],
         per_cell_all_senders: list[list[str]],
+        *,
+        batch_owner: str | None = None,
+        episode_date: dt.date | None = None,
+        resume: bool = False,
     ) -> PipelineOutcome:
         """Emit UserPipelineStarted per cell, then extract Episodes + write md."""
         if not cells:
@@ -91,14 +97,15 @@ class UserMemoryPipeline:
         # Emit upfront so OME-async strategies (atomic_fact / foresight /
         # cluster) start in parallel with the in-pipeline Episode work; they
         # consume the MemCell directly and do not depend on Episode output.
-        for cell, memcell_id in zip(cells, memcell_ids, strict=True):
-            await self._emit_pipeline_started(
-                memcell_id=memcell_id,
-                session_id=ingested.session_id,
-                app_id=ingested.app_id,
-                project_id=ingested.project_id,
-                cell=cell,
-            )
+        if not resume:
+            for cell, memcell_id in zip(cells, memcell_ids, strict=True):
+                await self._emit_pipeline_started(
+                    memcell_id=memcell_id,
+                    session_id=ingested.session_id,
+                    app_id=ingested.app_id,
+                    project_id=ingested.project_id,
+                    cell=cell,
+                )
 
         episode_prompt = self._prompt_loader.load("episode_extract")
         md_paths: list[str] = []
@@ -108,6 +115,10 @@ class UserMemoryPipeline:
         ):
             msg_count += len(cell.items)
             user_senders = _unique_user_senders(cell)
+            if not user_senders and batch_owner:
+                # A single-owner transcript can contain assistant-only cuts.
+                # Route the Episode without changing any speaker's role.
+                user_senders = [batch_owner]
             if not user_senders:
                 continue
             # One generic LLM call per cell (sender_id=None drives the algo's
@@ -159,6 +170,7 @@ class UserMemoryPipeline:
                         ep.owner_id,
                         inline=inline,
                         sections=sections,
+                        date=episode_date,
                         app_id=ingested.app_id,
                         project_id=ingested.project_id,
                     )

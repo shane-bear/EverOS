@@ -32,6 +32,7 @@ from everalgo.llm.types import ChatResponse
 from everalgo.testing.fake_llm import FakeLLMClient
 from sqlmodel import SQLModel
 
+from everos.core.errors import ConflictError, InfrastructureError, InvalidInputError
 from everos.core.persistence import MemoryRoot
 from everos.service.memorize import MemorizeResult, memorize
 
@@ -374,6 +375,185 @@ async def test_single_user_message_accumulates(
     assert result.status == "accumulated"
     assert _memcell_rows(tmp_path) == []
     assert _buffer_count(tmp_path) == 1
+
+
+@pytest.mark.parametrize("mode", ["agent", "chat"])
+async def test_keyed_batch_retries_missing_episodes_only(
+    tmp_path: Path,
+    memorize_env: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Fail before splitting, after one append, then after the last append."""
+    from everos.infra.persistence.sqlite import unprocessed_buffer_repo as repo
+    from everos.memory.extract.pipeline import user_memory
+    from everos.service import _boundary
+
+    svc = importlib.import_module("everos.service.memorize")
+    await memorize_env(mode=mode, fake_llm=_make_fake_llm([[1]]))
+    scope = {"session_id": "split", "batch_id": "a" * 64}
+    payload = {
+        **scope,
+        "messages": [
+            _user("question", 1700000000000, sender="studio"),
+            _assistant("reply", 1700000001000, sender="studio"),
+        ],
+    }
+    flush = {**scope, "messages": []}
+    add = await memorize(payload, defer_extraction=True)
+    assert add.batch_id == scope["batch_id"] and add.message_count == 2
+    assert await memorize(payload, defer_extraction=True) == add
+    assert (
+        await memorize({"session_id": "split", "messages": []}, is_final=True)
+    ).status == "accumulated"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _boundary, "_detect", AsyncMock(side_effect=InfrastructureError("offline"))
+        )
+        with pytest.raises(InfrastructureError, match="offline"):
+            await memorize(flush, is_final=True)
+    assert not _memcell_rows(tmp_path)
+
+    pipeline = svc._get_user_pipeline()
+    original = pipeline._ep_ext.aextract
+    calls = []
+
+    async def extract(cell: Any, **kwargs: Any) -> Any:
+        calls.append(cell.items[0].role)
+        if len(calls) in (2, 3, 4):
+            raise ValueError("bad model output")
+        return await original(cell, **kwargs)
+
+    monkeypatch.setattr(user_memory, "_EXTRACT_RETRY_BACKOFF", 0)
+    monkeypatch.setattr(pipeline._ep_ext, "aextract", extract)
+    started = AsyncMock(wraps=pipeline._emit_pipeline_started)
+    monkeypatch.setattr(pipeline, "_emit_pipeline_started", started)
+    with pytest.raises(ValueError, match="bad model output"):
+        await memorize(flush, is_final=True)
+    rows = _memcell_rows(tmp_path)
+    assert len(rows) == 2 and started.await_count == 2
+    (path,) = _episode_paths(tmp_path)
+    assert path.read_text().count("parent_id") == 1
+    monkeypatch.setattr(
+        _boundary, "_detect", AsyncMock(side_effect=AssertionError("recut"))
+    )
+    monkeypatch.setattr(
+        _boundary, "today_with_timezone", lambda: pytest.fail("date changed")
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            repo,
+            "complete_batch",
+            AsyncMock(side_effect=InfrastructureError("receipt")),
+        )
+        with pytest.raises(InfrastructureError, match="receipt"):
+            await memorize(flush, is_final=True)
+    result = await memorize(flush, is_final=True)
+    assert result.status == "extracted" and result.episode_count == 2
+    assert await memorize(payload, defer_extraction=True) == add
+    assert await memorize(flush, is_final=True) == result
+    assert started.await_count == 2
+    assert calls == ["user", "assistant", "assistant", "assistant", "assistant"]
+    assert len(_memcell_rows(tmp_path)) == 2
+    for row in rows:
+        assert path.read_text().count(row["memcell_id"]) == 1
+
+
+async def test_keyed_assistant_recovers_from_empty_output(
+    tmp_path: Path, memorize_env: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = importlib.import_module("everos.service.memorize")
+    await memorize_env(mode="agent", fake_llm=_make_fake_llm([[]]))
+    scope = {"session_id": "solo", "batch_id": "b" * 64}
+    payload = {
+        **scope,
+        "messages": [_assistant("status", 1700000000000, sender="studio")],
+    }
+    await memorize(payload, defer_extraction=True)
+    flush = {**scope, "messages": []}
+    with monkeypatch.context() as patch:
+        patch.setattr(svc._get_user_pipeline(), "run", AsyncMock())
+        with pytest.raises(InfrastructureError, match="Missing deferred Episodes"):
+            await memorize(flush, is_final=True)
+    assert not _episode_paths(tmp_path)
+    result = await memorize(flush, is_final=True)
+    assert result.batch_id == scope["batch_id"] and result.episode_count == 1
+    (row,) = _memcell_rows(tmp_path)
+    assert json.loads(row["payload_json"])["items"][0]["role"] == "assistant"
+    (path,) = _episode_paths(tmp_path)
+    assert "studio" in path.parts and row["memcell_id"] in path.read_text()
+
+
+async def test_keyed_http_receipts_and_plain_flush(
+    memorize_env: Callable[..., Any], tmp_path: Path
+) -> None:
+    import anyio
+    import httpx
+    from fastapi import FastAPI
+
+    from everos.entrypoints.api.routes.memorize import router
+
+    await memorize_env(mode="agent", fake_llm=_make_fake_llm([[]]))
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v2")
+    scope = {"session_id": "wire", "app_id": "app", "project_id": "project"}
+    key = "1e" * 32
+    payload = {
+        **scope,
+        "batch_id": key,
+        "defer_extraction": True,
+        "messages": [_assistant("status", 1700000000000, sender="studio")],
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test/api/v2/memory/"
+    ) as client:
+        add = await client.post("add", json=payload)
+        assert add.json()["data"] == {
+            "batch_id": key,
+            "message_count": 1,
+            "status": "accumulated",
+        }
+        plain = await client.post("flush", json=scope)
+        assert plain.json()["data"] == {"status": "no_extraction"}
+        for _ in range(2):
+            result = await client.post("flush", json={**scope, "batch_id": key})
+            assert result.json()["data"] == {
+                "batch_id": key,
+                "episode_count": 1,
+                "status": "extracted",
+            }
+    assert len(_memcell_rows(tmp_path)) == 1
+    (path,) = [item async for item in anyio.Path(tmp_path).rglob("episode-*.md")]
+    assert (await path.read_text()).count("parent_id") == 1
+
+
+async def test_keyed_batch_rejects_wrong_scope_and_payload(
+    memorize_env: Callable[..., Any],
+) -> None:
+    await memorize_env(fake_llm=_make_fake_llm())
+    scope = {"session_id": "guard", "batch_id": "c" * 64}
+    msg = _user("first", 1700000000000, sender="studio")
+    payload = {**scope, "messages": [msg]}
+    with pytest.raises(InvalidInputError):
+        await memorize(payload)
+    for other in (
+        {"sender_id": "other"},
+        {"role": "tool"},
+        {"content": [{"type": "image"}]},
+    ):
+        with pytest.raises(InvalidInputError):
+            await memorize(
+                {**scope, "messages": [msg, {**msg, **other}]}, defer_extraction=True
+            )
+    await memorize(payload, defer_extraction=True)
+    with pytest.raises(ConflictError):
+        await memorize(
+            {**scope, "messages": [{**msg, "content": "changed"}]},
+            defer_extraction=True,
+        )
+    for key in ("session_id", "project_id", "app_id", "batch_id"):
+        with pytest.raises(ConflictError):
+            await memorize({**scope, key: "d" * 64, "messages": []}, is_final=True)
 
 
 async def test_deferred_add_persists_without_llm_then_flushes(

@@ -506,6 +506,7 @@ the `status` field — see [Response body](#response-body) below.
 | `project_id` | `string` *(ScopeId)* | no | `"default"` | see [ScopeId](#scopeid-app_id-and-project_id) |
 | `messages` | `array<MessageItem>` | yes | — | 1–500 items |
 | `defer_extraction` | `boolean` | no | `false` | buffer durably without boundary or extraction LLM calls |
+| `batch_id` | `string` | no | — | 64 lowercase hex characters; requires `defer_extraction: true` |
 
 **`session_id`** — Identifies the conversation buffer on the server.
 Messages POSTed with the same `(session_id, app_id, project_id)`
@@ -527,6 +528,15 @@ detection, memcell creation, and all extraction pipelines, so batching
 clients can capture every turn cheaply and call `/flush` after an idle
 window, a size threshold, or a session switch. A successful deferred
 add always reports `status: "accumulated"`.
+
+**`batch_id`** — Opt into recoverable extraction for a single-owner
+transcript. All messages must have the same `sender_id`, nonblank text,
+a `user` or `assistant` role and no tool calls. The response includes
+`data.batch_id`. Repeat the same messages with the same key to recover
+the receipt. Reusing a key with different messages is a conflict. Keys are
+scoped to `(app_id, project_id, session_id)`. Unkeyed calls never consume
+keyed messages. Use one service process per memory root (session locks
+are process-local). Keep the SQLite receipts and Markdown together.
 
 #### Response body
 
@@ -592,6 +602,15 @@ or agent run to make sure pending context becomes durable memory.
 | `session_id` | `string` | yes | — | length 1–128 |
 | `app_id` | `string` *(ScopeId)* | no | `"default"` | — |
 | `project_id` | `string` *(ScopeId)* | no | `"default"` | — |
+
+**`batch_id`** (optional string) — Supply the exact key from a deferred
+add. Unknown keys are conflicts, never empty successes. A keyed flush
+returns `data.batch_id`, `status: "extracted"` and `episode_count` only
+after each cell has a persisted Episode for the transcript owner, including
+assistant-only cells. Speaker roles do not change. A retry resumes the
+same cuts and date, skips written Episodes, or returns the stored receipt.
+The receipt does not attest to asynchronous strategies or search indexing.
+Without a key the following ordinary session-buffer semantics apply.
 
 **`session_id`** — Identifies which buffer to flush. Must match the
 `session_id` of prior `/add` calls in the same `(app_id, project_id)`
