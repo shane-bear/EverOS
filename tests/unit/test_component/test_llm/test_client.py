@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
@@ -13,6 +15,7 @@ from everos.component.llm import readiness as readiness_mod
 from everos.component.llm._usage_client import UsageRecordingClient
 from everos.config import Settings
 from everos.config.settings import LLMSettings, ObservabilitySettings
+from everos.core.context.conversation import conversation_scope
 
 _client_mod = importlib.import_module("everos.component.llm.client")
 
@@ -119,6 +122,51 @@ class _StubResponse:
         self.finish_reason = finish_reason
         self.content = content
         self.model = "test-model"
+
+
+async def test_go_conversations_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset_singleton(monkeypatch)
+    _patch_settings(
+        monkeypatch,
+        api_key="test",
+        base_url="https://opencode.ai/inference/go/openai/v1/",
+    )
+    transport = AsyncMock()
+    transport.chat.return_value = _StubResponse(finish_reason="stop")
+    monkeypatch.setattr(_client_mod, "build_client", lambda cfg: transport)
+    client = _client_mod.get_llm_client()
+
+    async def extract(session: str, project: str) -> None:
+        with conversation_scope(session, "app", project):
+            await asyncio.sleep(0)
+            await client.chat([], extra_headers={"X-Trace": "keep"})
+
+    await asyncio.gather(
+        extract("private-id", "one"),
+        extract("private-id", "two"),
+        extract("different", "one"),
+    )
+    with conversation_scope("private-id", "app", "one", event_id="retry"):
+        await client.chat([])
+    headers = [c.kwargs["extra_headers"] for c in transport.chat.await_args_list]
+    ids = [h["x-opencode-session"] for h in headers]
+    assert len(set(ids[:3])) == 3
+    assert ids[0] == ids[3]
+    assert "private-id" not in ids[0]
+    assert headers[0]["X-Trace"] == "keep"
+    assert headers[0]["User-Agent"].startswith("EverOS/")
+
+
+async def test_other_endpoints_get_no_go_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_singleton(monkeypatch)
+    _patch_settings(monkeypatch, api_key="test", base_url="https://example.test/v1")
+    transport = AsyncMock()
+    transport.chat.return_value = _StubResponse(finish_reason="stop")
+    monkeypatch.setattr(_client_mod, "build_client", lambda cfg: transport)
+    await _client_mod.get_llm_client().chat([])
+    assert "extra_headers" not in transport.chat.await_args.kwargs
 
 
 class _StubInnerClient:

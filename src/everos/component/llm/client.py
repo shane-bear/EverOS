@@ -9,6 +9,8 @@ provider) instead of silently failing per-request downstream.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from everalgo.llm import build_client
@@ -17,8 +19,10 @@ from everalgo.llm.protocols import LLMClient
 from everalgo.llm.types import ChatMessage, ChatResponse
 from pydantic import BaseModel
 
+from everos import __version__
 from everos.component.utils.config_hints import missing_config_error
 from everos.config import load_settings
+from everos.core.context.conversation import conversation_identity
 from everos.core.observability.logging import get_logger
 
 from ._usage_client import UsageRecordingClient
@@ -37,8 +41,9 @@ class _LoggingLLMClient:
     us triage those without needing a repro from the caller.
     """
 
-    def __init__(self, inner: LLMClient) -> None:
+    def __init__(self, inner: LLMClient, *, opencode_go: bool = False) -> None:
         self._inner = inner
+        self._opencode_go = opencode_go
 
     async def chat(
         self,
@@ -50,6 +55,14 @@ class _LoggingLLMClient:
         response_format: type[BaseModel] | None = None,
         **extra: Any,
     ) -> ChatResponse:
+        if self._opencode_go:
+            # Scope per call, not per singleton. Never send raw tenant/session IDs.
+            scope = json.dumps(conversation_identity()).encode()
+            extra["extra_headers"] = {
+                **(extra.get("extra_headers") or {}),
+                "User-Agent": f"EverOS/{__version__}",
+                "x-opencode-session": hashlib.sha256(scope).hexdigest(),
+            }
         try:
             resp = await self._inner.chat(
                 messages,
@@ -117,7 +130,11 @@ def get_llm_client() -> LLMClient:
     # the response even when tracing is off, and it must observe the
     # exact reason the underlying provider reported (not one synthesised
     # by an inner wrapper).
-    _llm_client = _LoggingLLMClient(client)
+    _llm_client = _LoggingLLMClient(
+        client,
+        opencode_go=llm_cfg.base_url.rstrip("/")
+        == "https://opencode.ai/inference/go/openai/v1",
+    )
     logger.info("llm_client_built", model=llm_cfg.model)
     return _llm_client
 
