@@ -29,6 +29,7 @@ from uuid import uuid4
 from structlog.contextvars import bound_contextvars
 
 from everos.component.utils.datetime import get_utc_now
+from everos.core.context.conversation import conversation_scope
 from everos.core.observability.logging import get_logger
 from everos.core.observability.tracing import memory_span, use_traceparent
 from everos.infra.ome._dispatch._state import _CURRENT_STRATEGY
@@ -226,6 +227,12 @@ class Runner:
                     # agent span roots its own trace (e.g. cron / recovery).
                     with (
                         use_traceparent(traceparent),
+                        conversation_scope(
+                            getattr(event, "session_id", None),
+                            getattr(event, "app_id", None),
+                            getattr(event, "project_id", None),
+                            event_id=event.event_id,
+                        ),
                         memory_span(
                             f"everos.ome.{meta.name}",
                             observation_type="agent",

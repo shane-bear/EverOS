@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from everos.component.llm import get_llm_client
 from everos.config import load_settings
 from everos.core.context import resolve_request_id
+from everos.core.context.conversation import conversation_scope
 from everos.core.observability.tracing import memory_span
 from everos.core.persistence import MemoryRoot
 from everos.infra.ome.config import OMEConfig
@@ -215,16 +216,21 @@ async def memorize(
         if defer_extraction
         else "everos.memory.add"
     )
-    with memory_span(
-        span_name,
-        observation_type="span",
-        session_id=session_id,
-        metadata={
-            "mode": mode,
-            "is_final": is_final,
-            "defer_extraction": defer_extraction,
-            "request_id": resolve_request_id(),
-        },
+    with (
+        conversation_scope(
+            session_id, payload.get("app_id"), payload.get("project_id")
+        ),
+        memory_span(
+            span_name,
+            observation_type="span",
+            session_id=session_id,
+            metadata={
+                "mode": mode,
+                "is_final": is_final,
+                "defer_extraction": defer_extraction,
+                "request_id": resolve_request_id(),
+            },
+        ),
     ):
         async with asyncio.timeout(settings.memorize.session_lock_timeout_seconds):
             async with get_session_lock(session_id):

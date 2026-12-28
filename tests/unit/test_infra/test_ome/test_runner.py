@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from everos.core.context.conversation import conversation_identity, conversation_scope
 from everos.infra.ome._dispatch.runner import Runner
 from everos.infra.ome._stores.run_record import RunRecordStore
 from everos.infra.ome._stores.storage import OMEStorage
@@ -29,6 +30,35 @@ async def setup(tmp_path: Path):
     sem = asyncio.Semaphore(20)
     config = OMEConfig(jobstore_path=tmp_path / "ome.db")
     return rec_store, sem, config
+
+
+async def test_background_session_overrides_scheduling_context(setup) -> None:
+    rec_store, sem, config = setup
+    seen = []
+
+    class Scoped(_E):
+        session_id: str = "source"
+        project_id: str = "studio"
+
+    @offline_strategy(name="capture", trigger=Immediate(on=[_E, Scoped]), emits=[])
+    async def capture(event: BaseEvent, ctx: StrategyContext) -> None:
+        seen.append(conversation_identity())
+
+    runner = Runner(
+        run_record_store=rec_store,
+        engine_sem=sem,
+        emit_hook=_no_emit,
+        config=config,
+        engine=MagicMock(),
+    )
+    with conversation_scope("unrelated", None, None):
+        parent = conversation_identity()
+        await runner.run(capture.meta, Scoped(), run_id="r1", max_retries_snapshot=0)
+        await runner.run(
+            capture.meta, _E(event_id="job"), run_id="r2", max_retries_snapshot=0
+        )
+        assert conversation_identity() == parent
+    assert seen == [("memory", "default", "studio", "source"), ("event", "job")]
 
 
 @pytest.mark.asyncio
