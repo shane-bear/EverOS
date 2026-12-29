@@ -164,6 +164,27 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for the full onboarding walkthrough.
 > Claude Code is not required to contribute, and the CI gates remain the
 > source of truth.
 
+### Studio fork: importing a stable release
+
+Merge the official release, not a moving branch. When the checked range
+contains the pinned release commit, `make check-commits` checks the fork's
+commits on **all** branches of the merge and excludes only that release
+and its ancestors. No subject exemptions or local tag names are involved.
+A normal range without the release tip is checked unchanged.
+
+Before updating `UPSTREAM_RELEASE` in `scripts/check_commit_messages.py`,
+confirm the tag is a published stable release on EverMind-AI/EverOS. Compare
+its peeled commit from the official remote with the local merge input:
+
+```sh
+git ls-remote --tags https://github.com/EverMind-AI/EverOS.git 'refs/tags/v1.8.0^{}'
+git rev-parse 'v1.8.0^{commit}'
+make check-commits RANGE=origin/main..HEAD
+```
+
+The two object IDs must match the full pin. Never pin a fork merge, a PR
+head, or an unpublished commit. PR titles follow the same rules as before.
+
 ## References
 
 - Architecture: [architecture.md](architecture.md)

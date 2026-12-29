@@ -24,6 +24,11 @@ ALLOWED_TYPES = (
 TITLE_RE = re.compile(rf"^({'|'.join(ALLOWED_TYPES)})(\([A-Za-z0-9._/-]+\))?(!)?: .+")
 MAX_TITLE_LENGTH = 72
 
+# The peeled EverMind-AI/EverOS v1.8.0 tag, not a mutable local tag or a
+# subject pattern. Only commits reachable from this release belong to the
+# upstream import. See docs/engineering.md for the independent verification.
+UPSTREAM_RELEASE = "d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b"
+
 
 def _run_git(args: list[str]) -> str:
     return subprocess.check_output(["git", *args], text=True).strip()
@@ -73,12 +78,13 @@ def _pull_request_range(pr_base: str) -> str:
     return f"{pr_base}..HEAD"
 
 
-def _commit_rows(commit_range: str) -> list[tuple[str, str, str]]:
+def _commit_rows(commit_range: str, *exclude: str) -> list[tuple[str, str, str]]:
     output = _run_git(
         [
             "log",
             "--format=%H%x00%s%x00%P",
             commit_range,
+            *(f"^{commit}" for commit in exclude),
         ]
     )
     if not output:
@@ -99,7 +105,12 @@ def _is_exempt(subject: str, parents: str) -> bool:
 
 def _validate(commit_range: str) -> list[str]:
     failures: list[str] = []
-    for commit, subject, parents in _commit_rows(commit_range):
+    rows = _commit_rows(commit_range)
+    if any(commit == UPSTREAM_RELEASE for commit, _, _ in rows):
+        # This range actually imports the release. Keep both sides of every
+        # merge above it: --first-parent would also hide fork topic commits.
+        rows = _commit_rows(commit_range, UPSTREAM_RELEASE)
+    for commit, subject, parents in rows:
         if _is_exempt(subject, parents):
             continue
 

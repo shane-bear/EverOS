@@ -109,6 +109,29 @@ def test_bad_subject_on_the_pr_still_fails(
     assert "subject is 73 chars" in failures[0]
 
 
+def test_release_import_still_checks_fork_commits_on_both_sides(
+    merge_ref_repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The release boundary is ancestry, not a subject or a parent position."""
+    repo, base = merge_ref_repo
+    checker = _load_checker()
+    monkeypatch.chdir(repo)
+    # The second branch point on main represents an imported upstream tip.
+    upstream = _git(repo, "rev-parse", "main^1")
+    monkeypatch.setattr(checker, "UPSTREAM_RELEASE", upstream)
+    assert checker._validate(f"{base}..main") == []
+
+    _git(repo, "checkout", "-q", "-b", "topic", "pr")
+    topic_bad = _commit(repo, _BAD_SUBJECT)
+    _git(repo, "checkout", "-q", "main")
+    fork_bad = _commit(repo, "nonconforming fork subject")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge topic", "topic")
+    failures = checker._validate(f"{base}..main")
+    assert len(failures) == 2
+    assert any(failure.startswith(topic_bad[:12]) for failure in failures)
+    assert any(failure.startswith(fork_bad[:12]) for failure in failures)
+
+
 def test_non_merge_checkout_falls_back_to_the_reported_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
