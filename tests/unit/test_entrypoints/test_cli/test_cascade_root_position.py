@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import hermetic_env
+
 
 @pytest.fixture
 def isolated_root(tmp_path: Path) -> Iterator[Path]:
@@ -47,6 +49,7 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        env=hermetic_env(),
     )
 
 

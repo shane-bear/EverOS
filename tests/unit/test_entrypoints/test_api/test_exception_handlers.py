@@ -9,7 +9,6 @@ White-box surfaces: none — assertions are purely on HTTP response shape.
 from __future__ import annotations
 
 import pytest
-from everalgo.llm import LLMError
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -19,9 +18,13 @@ from everos.core.errors import (
     EmbeddingServiceError,
     ExtractionEmptyError,
     FilterError,
+    LLMNotConfiguredError,
     LLMServiceError,
     MultimodalNotEnabledError,
     PathTraversalError,
+    PayloadTooLargeError,
+    PurgeNonceInvalidError,
+    QueueSaturatedError,
     StorageError,
     UnsupportedModalityError,
 )
@@ -32,6 +35,9 @@ from everos.entrypoints.api.exception_handlers import register_handlers
 # ---------------------------------------------------------------------------
 
 
+_LLM_NOT_CONFIGURED_MESSAGE = "LLM api_key is not set. Edit everos.toml section [llm]."
+
+
 def _make_app() -> FastAPI:
     """Build a minimal FastAPI app with synthetic routes that raise each error."""
     app = FastAPI()
@@ -40,6 +46,10 @@ def _make_app() -> FastAPI:
     @app.get("/raise/not-found")
     async def _not_found() -> None:
         raise DocumentNotFoundError("doc_abc123")
+
+    @app.get("/raise/purge-nonce-invalid")
+    async def _purge_nonce_invalid() -> None:
+        raise PurgeNonceInvalidError("unknown nonce")
 
     @app.get("/raise/conflict")
     async def _conflict() -> None:
@@ -77,9 +87,17 @@ def _make_app() -> FastAPI:
     async def _llm() -> None:
         raise LLMServiceError("LLM rate limit exceeded")
 
-    @app.get("/raise/everalgo-llm")
-    async def _everalgo_llm() -> None:
-        raise LLMError("provider detail must not leave the server")
+    @app.get("/raise/payload-too-large")
+    async def _payload_too_large() -> None:
+        raise PayloadTooLargeError("payload is 5 MiB, limit is 4 MiB")
+
+    @app.get("/raise/queue-saturated")
+    async def _queue_saturated() -> None:
+        raise QueueSaturatedError("memorize queue saturated for session s1")
+
+    @app.get("/raise/llm-not-configured")
+    async def _llm_not_configured() -> None:
+        raise LLMNotConfiguredError(_LLM_NOT_CONFIGURED_MESSAGE)
 
     @app.get("/raise/runtime")
     async def _runtime() -> None:
@@ -138,6 +156,32 @@ async def test_not_found_returns_404(client: AsyncClient) -> None:
     data = resp.json()
     assert data["error"]["code"] == "NOT_FOUND"
     _assert_envelope(data, path="/raise/not-found")
+
+
+async def test_payload_too_large_returns_413(client: AsyncClient) -> None:
+    """PayloadTooLargeError → HTTP 413, code=PAYLOAD_TOO_LARGE."""
+    resp = await client.get("/raise/payload-too-large")
+    assert resp.status_code == 413
+    data = resp.json()
+    assert data["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    _assert_envelope(data, path="/raise/payload-too-large")
+
+
+async def test_queue_saturated_returns_429(client: AsyncClient) -> None:
+    """QueueSaturatedError → HTTP 429, code=QUEUE_SATURATED."""
+    resp = await client.get("/raise/queue-saturated")
+    assert resp.status_code == 429
+    data = resp.json()
+    assert data["error"]["code"] == "QUEUE_SATURATED"
+    _assert_envelope(data, path="/raise/queue-saturated")
+
+
+async def test_purge_nonce_invalid_returns_404(client: AsyncClient) -> None:
+    resp = await client.get("/raise/purge-nonce-invalid")
+    assert resp.status_code == 404
+    data = resp.json()
+    assert data["error"]["code"] == "PURGE_NONCE_INVALID"
+    _assert_envelope(data, path="/raise/purge-nonce-invalid")
 
 
 async def test_conflict_returns_409(client: AsyncClient) -> None:
@@ -218,31 +262,22 @@ async def test_embedding_service_error_routes_to_503(client: AsyncClient) -> Non
 
 
 async def test_llm_service_error_routes_to_503(client: AsyncClient) -> None:
-    """LLMServiceError gets the dedicated retryable upstream code."""
+    """LLMServiceError (InfrastructureError subclass) → 503 via MRO."""
     resp = await client.get("/raise/llm")
     assert resp.status_code == 503
     data = resp.json()
-    assert data["error"]["code"] == "UPSTREAM_LLM_UNAVAILABLE"
-    assert data["error"]["message"] == (
-        "Upstream LLM request failed; retry may succeed."
-    )
-    assert "rate limit" not in data["error"]["message"]
+    assert data["error"]["code"] == "EXTERNAL_SERVICE_UNAVAILABLE"
     _assert_envelope(data, path="/raise/llm")
 
 
-async def test_exhausted_everalgo_llm_error_routes_to_safe_503(
-    client: AsyncClient,
-) -> None:
-    """The error retried by PR #1 eventually maps without leaking detail."""
-    resp = await client.get("/raise/everalgo-llm")
-    assert resp.status_code == 503
+async def test_llm_not_configured_returns_422(client: AsyncClient) -> None:
+    """LLMNotConfiguredError (a RuntimeError) → 422, not the 500 catch-all."""
+    resp = await client.get("/raise/llm-not-configured")
+    assert resp.status_code == 422
     data = resp.json()
-    assert data["error"]["code"] == "UPSTREAM_LLM_UNAVAILABLE"
-    assert data["error"]["message"] == (
-        "Upstream LLM request failed; retry may succeed."
-    )
-    assert "provider detail" not in str(data)
-    _assert_envelope(data, path="/raise/everalgo-llm")
+    assert data["error"]["code"] == "PROVIDER_NOT_CONFIGURED"
+    assert data["error"]["message"] == _LLM_NOT_CONFIGURED_MESSAGE
+    _assert_envelope(data, path="/raise/llm-not-configured")
 
 
 # ---------------------------------------------------------------------------

@@ -3,54 +3,30 @@
 The helper is the foundation under every strategy that performs a
 read → modify → write on shared state; its own behaviour (lock reuse,
 strategy isolation, FIFO serialisation, parallel keys) is exercised
-here, in isolation from any business strategy.
+here, in isolation from any business strategy. Every call returns a fresh
+context manager over the same lock, so lock identity is not observable; the
+tests pin behaviour instead.
 """
 
 from __future__ import annotations
 
 import asyncio
 
-import pytest
+from everos.memory._partition_locks import get_partition_lock
 
-from everos.memory._partition_locks import (
-    _reset_for_tests,
-    get_partition_lock,
-)
+# No local reset fixture: ``tests/conftest.py`` resets ``LOCKS`` around
+# every test (pinned in ``tests/unit/test_core/test_locks.py``).
 
 
-@pytest.fixture(autouse=True)
-def _isolate_locks() -> None:
-    """Each test gets a clean registry — no inherited holders / waiters."""
-    _reset_for_tests()
+async def test_different_strategies_share_no_locks_for_identical_key() -> None:
+    """Strategy namespaces are independent — same key string is two locks.
 
-
-def test_same_strategy_same_key_returns_identical_lock() -> None:
-    """Repeat lookups must reuse the lock (otherwise serialisation breaks)."""
-    a = get_partition_lock("strategy_x", "k1")
-    b = get_partition_lock("strategy_x", "k1")
-    assert a is b
-
-
-def test_same_strategy_different_keys_return_distinct_locks() -> None:
-    """Different partition keys must not block each other."""
-    assert get_partition_lock("strategy_x", "k1") is not get_partition_lock(
-        "strategy_x", "k2"
-    )
-
-
-def test_different_strategies_share_no_locks_for_identical_key() -> None:
-    """Strategy namespaces are independent — same key string is two locks."""
-    assert get_partition_lock("strategy_x", "k1") is not get_partition_lock(
-        "strategy_y", "k1"
-    )
-
-
-def test_reset_for_tests_drops_every_lock() -> None:
-    """After reset the registry is empty; the next lookup returns a fresh lock."""
-    before = get_partition_lock("strategy_x", "k1")
-    _reset_for_tests()
-    after = get_partition_lock("strategy_x", "k1")
-    assert before is not after
+    Were they one lock, the nested acquire would wait on itself forever.
+    """
+    async with asyncio.timeout(1):
+        async with get_partition_lock("strategy_x", "k1"):
+            async with get_partition_lock("strategy_y", "k1"):
+                pass
 
 
 async def test_same_key_serialises_concurrent_acquirers() -> None:

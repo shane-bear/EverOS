@@ -1,338 +1,410 @@
-# Running the LoCoMo Benchmark
+# Benchmarks
 
-EverOS ships a self-contained runner for the
-[LoCoMo](https://github.com/snap-research/locomo) (Long Conversation Memory)
-benchmark ([Maharana et al., 2024](https://arxiv.org/abs/2402.17753)).
-LoCoMo evaluates how well a memory system retrieves facts from long
-multi-session dialogues across four question categories: **single-hop**,
-**multi-hop**, **open-domain**, and **temporal**. This guide walks through
-reproducing EverOS's LoCoMo retrieval scores locally.
+One runner, four benchmarks, four stages: ADD, SEARCH, ANSWER, JUDGE.
+Per-benchmark rules live in `benchmarks/adapters/<name>.py`.
 
-## Pipeline at a glance
+> Also available in Chinese: [README.zh.md](README.zh.md).
 
-Each conversation runs through a four-stage pipeline:
+## Results
 
+Each benchmark's published number, from its config in `benchmarks/configs/`.
+
+| Benchmark | Questions | Accuracy | Decider | Answer model |
+|---|---|---|---|---|
+| [LoCoMo](locomo.md) | 1,540 | **94.61\*** | -- (`agentic` uses none) | `openai/gpt-4.1-mini` |
+| LongMemEval | 500 | **94.00** | `qwen3.6-27B` | `google/gemini-3.6-flash` |
+| EverMemBench | 2,400 | **66.67** | `qwen3.6-27B` | `google/gemini-3-flash-preview` |
+| SubtleMemory | 1,522 | **71.75** | `qwen3.6-27B` | `openai/gpt-5.4` |
+
+\* Re-judged: the 99 questions whose gold answer the LoCoMo audit disputes are graded against
+its corrected answers.
+
+> **Accuracy** is a micro accuracy for every benchmark in this table:
+> `sum(correct) / sum(total)` over all graded questions. The per-category lines in
+> `report.txt` are reported, never averaged into it, so a category with few questions
+> moves the headline less than a large one does.
+>
+> **EverMemBench** -- most rows of its published comparison table are the macro mean of
+> their category columns, a different statistic from the micro accuracy here.
+>
+> **SubtleMemory** — routes each question between two answer contracts on whether
+> fact extraction found a conflict; the adapter does this automatically.
+
+### More results
+
+- [LoCoMo](locomo.md): accuracy and search time of every retrieval method across models,
+  batch or step boundary detection, and write latency per stage.
+- [Search throughput](throughput.md): sustained `hybrid` and `keyword` search rates,
+  latency, CPU and memory on a 4-core, 8 GB server, 1.7.1 against 1.8.0, and the
+  harness in `throughput/` that measures them.
+
+## Quick start
+
+A smoke test on LoCoMo, from a fresh clone. Run every command from the repository
+root.
+
+```bash
+uv sync
+uv run python -m nltk.downloader -d .venv/nltk_data punkt_tab stopwords
+bash benchmarks/download_data.sh locomo
+cp benchmarks/.env.example benchmarks/.env   # then fill in its REQUIRED lines:
+                                             # OpenRouter key x3, DeepInfra key x2
+DATASET=locomo bash benchmarks/reproduce.sh --smoke
+# With only an OpenRouter key -- keyword search instead:
+DATASET=locomo bash benchmarks/reproduce.sh --smoke --methods keyword
 ```
-ADD ──► wait_ready ──► SEARCH ──► ANSWER ──► JUDGE
- │         │              │          │          │
- │  ingest msgs &    query EverOS  generate   LLM-as-judge
- │  flush per-session  per QA pair  answers    majority vote
- │  into EverOS                     from       (judge_runs×)
- │                                  context
- ▼
- cascade + OME drain
- (per-conv polling)
-```
 
-- **ADD** — sends LoCoMo sessions to EverOS (`/add` + `/flush`), then polls
-  cascade and OME queues until the conversation's data is fully indexed.
-- **SEARCH** — queries EverOS `/search` for each QA question.
-- **ANSWER** — feeds retrieved episodes to an LLM to generate an answer.
-- **JUDGE** — an LLM judge scores each answer as CORRECT or WRONG against
-  the gold answer; runs `judge_runs` times per question and majority-votes.
+Which keys each retrieval method needs is in [Which keys you need](#which-keys-you-need).
 
-Stages are **independently re-runnable** — each reads from and writes to
-JSONL files, so you can re-judge with a different model without re-ingesting
-or re-searching.
+Each step is explained below, with a check that tells you it worked. Before it starts
+anything, the run checks the data and the keys and lists everything missing at once,
+so a failed first attempt costs nothing.
 
-Multiple conversations run **in parallel** via `conversations_concurrency`.
-Within each conversation, search and eval questions run concurrently via
-`search_concurrency` and `eval_concurrency`.
+**You need:**
 
-## Contents
-
-- [Prerequisites](#prerequisites)
-- [Configuration](#configuration)
-- [1. Prepare the dataset](#1-prepare-the-dataset)
-- [2. Start the server](#2-start-the-server)
-- [3. Run the benchmark](#3-run-the-benchmark)
-- [4. Output](#4-output)
-- [CLI reference](#cli-reference)
-- [Notes](#notes)
+- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- `bash` and `curl` (macOS or Linux; on Windows use WSL2, see
+  [docs/windows.md](../docs/windows.md))
+- An [OpenRouter](https://openrouter.ai) key for the LLMs: extraction, answer and judge,
+  and the search-time calls of `agentic` and `llm_multiround`. With it alone you can run
+  `--methods keyword`.
+- A [DeepInfra](https://deepinfra.com) key, when the retrieval methods you run need
+  EverOS's default embedding (`Qwen/Qwen3-Embedding-4B`) or rerank
+  (`Qwen/Qwen3-Reranker-4B`) model: `vector`, `hybrid` and `llm_multiround` need
+  embedding, `agentic` needs both, `keyword` needs neither. See
+  [Which keys you need](#which-keys-you-need).
 
 ---
 
-## Prerequisites
+## 1. Install dependencies
 
-- A working EverOS installation — complete **all steps** in
-  [QUICKSTART.md](../QUICKSTART.md) (configure providers, start server,
-  verify search works — not just `/health`)
-- Python 3.12+ with `tqdm` installed (`pip install tqdm`)
-- EverOS configured for chat-only extraction — in your `everos.toml`:
+```bash
+uv sync
+uv run python -m nltk.downloader -d .venv/nltk_data punkt_tab stopwords
+```
 
-  ```toml
-  [memorize]
-  mode = "chat"
-  ```
+LoCoMo indexes and searches with the NLTK tokenizer of the EverAlgo harness
+(`EVEROS_TOKENIZER__NAME = "nltk"` in `configs/locomo.toml`), which needs the
+NLTK data above; `make install-deps` fetches it too. A store indexed with another
+tokenizer cannot be searched with this one, so reuse only stores built under the
+same setting.
 
-  And in `ome.toml`, disable strategies the benchmark does not use:
+**Done when** `uv sync` exits without an error and `.venv/bin/python` exists.
 
-  ```toml
-  [strategies.extract_foresight]
-  enabled = false
+## 2. Get the data
 
-  [strategies.extract_user_profile]
-  enabled = false
-  ```
+```bash
+bash benchmarks/download_data.sh locomo   # or longmemeval | evermembench | subtlememory | all
+```
 
-  This keeps episode extraction, `extract_atomic_facts`, and
-  `trigger_profile_clustering` (agentic search relies on clusters),
-  while cutting unnecessary LLM calls from foresight and profile
-  extraction.
+The script fetches only the files the adapter reads, straight to the path the config
+expects, and keeps files that are already there, so running it again finishes an
+interrupted download. For EverMemBench it also runs the one-time conversion.
 
-- Copy `benchmarks/.env.example` → `benchmarks/.env` and fill in your API
-  keys:
+| Benchmark | Lands at | Download | Source |
+|---|---|---|---|
+| LoCoMo | `benchmarks/data/locomo10.json`, plus the gold audit `locomo-audit-errors.json` | 2.8 MB + 151 KB | [snap-research/locomo](https://github.com/snap-research/locomo), [dial481/locomo-audit](https://github.com/dial481/locomo-audit) |
+| LongMemEval | `benchmarks/data/longmemeval_s.json` | 278 MB | [xiaowu0162/longmemeval](https://huggingface.co/datasets/xiaowu0162/longmemeval) |
+| EverMemBench | `benchmarks/data/evermembench.json` | 10 files | [EverMind-AI/EverMemBench-Dynamic](https://huggingface.co/datasets/EverMind-AI/EverMemBench-Dynamic) |
+| SubtleMemory | `benchmarks/data/subtlememory/persona_{0..9}/` | 20 files | [Yummytanmo/SubtleMemory](https://huggingface.co/datasets/Yummytanmo/SubtleMemory) |
+
+EverMemBench also keeps its raw release in `benchmarks/data/raw/EverMemBench-Dynamic/`;
+the adapter reads session names from it at run time, so leave it in place.
+
+**Done when** the output contains `Data ready.`
+
+Already have a copy elsewhere? Point `BENCH_DATA_LOCOMO`, `BENCH_DATA_LONGMEMEVAL`,
+`BENCH_DATA_EVERMEMBENCH`, `BENCH_DATA_SUBTLEMEMORY` or `BENCH_DATA_LOCOMO_AUDIT` in
+`benchmarks/.env` at it instead.
+
+## 3. Configure
 
 ```bash
 cp benchmarks/.env.example benchmarks/.env
-# Edit benchmarks/.env:
-ANSWER_API_KEY=sk-...                           # LLM for generating answers
-ANSWER_BASE_URL=https://openrouter.ai/api/v1
-JUDGE_API_KEY=sk-...                            # LLM for judging answers
-JUDGE_BASE_URL=https://openrouter.ai/api/v1
 ```
 
-Keys are comma-separated for round-robin failover (e.g.
-`ANSWER_API_KEY=sk-aaa,sk-bbb`). More keys raise the effective RPM
-ceiling, which lets you increase `eval_concurrency` in `config.toml` for
-faster answer/judge throughput.
+Fill in the keys in the `REQUIRED` block at the top of the file. Everything else
+works as shipped.
 
-## Configuration
-
-The only required configuration is provider credentials — copy
-`benchmarks/.env.example` → `benchmarks/.env` and fill in your API keys
-(already done in [Prerequisites](#prerequisites)).
-
-Everything else has sensible defaults in `benchmarks/config.toml` — see
-the comments in that file for tunable parameters.
-
-## 1. Prepare the dataset
-
-LoCoMo 10 contains 10 multi-session conversations (~50 sessions each,
-~150 QA pairs per conversation across 4 categories, adversarial
-category excluded).
-
-```bash
-mkdir -p data
-curl -o data/locomo10.json \
-  https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json
-```
-
-## 2. Start the server
-
-Raise the file descriptor limit **before** starting — concurrent agentic
-searches open many LanceDB segment files simultaneously (EverOS compacts
-segments automatically, but burst concurrency during benchmark can exceed
-the default macOS limit of 256):
-
-```bash
-ulimit -n 10240
-everos server start [--root <path>]
-```
-
-> **Important:** if you use a custom `--root`, pass the same path to the
-> benchmark runner via `--everos-root` — the runner polls the cascade and
-> OME databases under that root to know when data is ready. A mismatch
-> causes silent readiness false-positives.
-
-## 3. Run the benchmark
-
-All runs require `--run-name`, which becomes the `project_id` used for data
-isolation (see [Run isolation](#run-isolation) below).
-
-**Smoke test first** — verify end-to-end connectivity before a full run:
-
-```bash
-python benchmarks/run.py --run-name smoke --smoke [--everos-root <path>]
-```
-
-**Full run (all 10 conversations):**
-
-```bash
-python benchmarks/run.py --run-name locomo-agentic [--everos-root <path>]
-```
-
-**Single conversation:**
-
-```bash
-python benchmarks/run.py --run-name locomo-agentic --conv 0 [--everos-root <path>]
-```
-
-**Skip ingest, re-run search + answer + judge:**
-
-```bash
-python benchmarks/run.py --run-name locomo-agentic --stages search answer judge
-```
-
-**Re-judge only (reuse existing answer JSONL):**
-
-```bash
-python benchmarks/run.py --run-name locomo-agentic --stages judge
-```
-
-## 4. Output
-
-Output root is `benchmarks/results/<run-name>/`:
-
-```
-benchmarks/results/<run-name>/
-├── run_spec.json                  # reproducibility snapshot (git hash, config, stages)
-├── conv0/
-│   ├── search_<method>.jsonl      # per-question search results
-│   ├── answer_<method>.jsonl      # per-question generated answers
-│   ├── judge_<method>.jsonl       # per-question judge verdicts
-│   └── error.log                  # only on failure — full traceback
-├── conv1/ … conv9/
-├── report.json                    # aggregate accuracy by method + category
-└── report.txt                     # human-readable accuracy table
-```
-
-`report.json` and `report.txt` are written after all conversations finish
-(only when the `judge` stage is included).
-
-**Sample `report.txt`:**
-
-```
-================================================================
-  EverOS LoCoMo Benchmark Report
-================================================================
-
-Run Info
-  Run name:       locomo-agentic
-  Generated:      2026-06-28T14:30:00+00:00
-  Git hash:       abc1234
-  EverOS version: 1.1.0
-  Python:         3.12.11
-  Conversations:  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-  Stages:         ['add', 'search', 'answer', 'judge']
-
-Configuration
-  Answer model:   gpt-4.1-mini
-  Judge model:    gpt-4o-mini
-  Judge runs:     3
-  Top-k:          10
-  Eval owner:     speaker_a
-
-----------------------------------------------------------------
-  Method: agentic
-----------------------------------------------------------------
-
-  Max accuracy:     93.4% (best of 3 judge runs / mean / majority)
-  Majority:         93.3% (1437/1540)
-  Mean accuracy:    93.3% (avg across 3 judge runs)
-
-  Per category:
-    1. single-hop     94.0% (265/282)
-    2. multi-hop      91.0% (292/321)
-    3. open-domain    80.2% (77/96)
-    4. temporal       95.5% (803/841)
-
-  Per conversation:
-    conv0    93.4% (142/152)
-    conv1    96.3% (78/81)
-    ...
-
-  Search: 1540 queries, avg 23.1s, p50 19.4s, max 142.3s
-  Answer: 1540 questions, avg 4.7s, 7,224,168 tokens
-  Judge:  1540 questions × 3 runs, 2,335,683 tokens, unanimous 95.2%
-
-  Total tokens: 9,559,851
-```
-
-## CLI reference
-
-| Flag | Default | Description |
+| Variable | Value | Used by |
 |---|---|---|
-| `--run-name` | *(required)* | Run name — maps to `project_id` for data isolation |
-| `--conv` | `0 1 2 … 9` | Conversation indices to run |
-| `--stages` | `add search answer judge` | Pipeline stages to execute |
-| `--config` | `config` | TOML config name (without `.toml` extension) |
-| `--base-url` | `http://localhost:8000` | EverOS server address |
-| `--everos-root` | `~/.everos` | EverOS root path (for cascade/OME queue polling) |
-| `--data-path` | `data/locomo10.json` | Path to LoCoMo dataset JSON |
-| `--smoke` | off | Smoke mode: 2 convs, first 50 msgs each, 10 QA (stratified), `judge_runs=1` |
+| `EVEROS_LLM__API_KEY` | OpenRouter key | the EverOS servers: extraction (ADD) and the retrieval decider |
+| `EVEROS_EMBEDDING__API_KEY` | DeepInfra key | the EverOS servers: embedding (Qwen3-Embedding-4B by default) -- every retrieval method except `keyword` |
+| `EVEROS_RERANK__API_KEY` | DeepInfra key | the EverOS servers: rerank (Qwen3-Reranker-4B by default) -- `agentic` only; without it every `agentic` search fails |
+| `ANSWER_API_KEY` | OpenRouter key | ANSWER |
+| `JUDGE_API_KEY` | OpenRouter key | JUDGE |
 
-## Notes
+### Which keys you need
 
-### Evaluation methodology
+EverOS needs only an LLM; embedding and rerank are optional providers that unlock more
+retrieval methods (see [What works with one key?](../README.md#what-works-with-one-key)).
+A benchmark therefore needs what its retrieval method needs -- `methods` in
+`configs/<dataset>.toml` (`agentic` for LoCoMo, `llm_multiround` for the other three),
+or `--methods` for one run:
 
-The runner uses an **LLM-as-Judge** approach: a judge LLM receives the
-question, the gold answer, and the generated answer, then outputs `CORRECT`
-or `WRONG`. Each question is judged `judge_runs` times (default 3); the
-final verdict is a **majority vote**. Accuracy = correct / total per method
-and per category.
+| Retrieval method | OpenRouter key: LLMs | DeepInfra key: embedding, `Qwen/Qwen3-Embedding-4B` | DeepInfra key: rerank, `Qwen/Qwen3-Reranker-4B` |
+|---|---|---|---|
+| `keyword` (BM25 only) | yes | -- | -- |
+| `vector`, `hybrid` | yes | yes | -- |
+| `llm_multiround` | yes | yes | -- |
+| `agentic` | yes | yes | yes |
 
-The four LoCoMo question categories test different retrieval capabilities:
+Every method needs the LLMs for extraction, answers and judging; `agentic` and
+`llm_multiround` also call one while they search.
 
-| Category | Name | Tests |
+Without an embedding provider EverOS also skips reflection and skill extraction during
+ADD, so a `keyword` run measures a smaller pipeline, and its score is not comparable
+to [Results](#results). The run checks exactly these requirements for the
+methods you chose, before anything starts.
+
+Models, `top_k`, retrieval settings and concurrency are set in
+`benchmarks/configs/<dataset>.toml`, not in `.env`; the optional decider override below
+is the only model setting `.env` takes. `reproduce.sh` passes no model overrides.
+Strategy switches (`[ome_strategies]`, e.g. LoCoMo's profile off) are written as
+each started server's `ome.toml`, where EverOS reads them. LoCoMo's config also files
+every message under the queried speaker (`message_owner = "eval_owner"`), and a turn
+that shares an image reaches the extractor with the image's caption in front of its
+text; both decide what is stored, so both are part of the ingest identity.
+
+`flush_scope` decides how much of a conversation goes into one EverOS session, flushed
+once at its end: `"session"` (the default, every shipped config) flushes each dataset
+session apart; `"conversation"` sends the whole conversation as one session, as the
+EverAlgo reference harness did, so a memory may span two dataset sessions. It is
+refused for datasets whose sessions carry their own ids.
+
+**Optional -- a separate retrieval decider** (`llm_multiround` only). Each config comes
+pre-filled with the decider behind its published number (the Decider column in
+[Results](#results); for LoCoMo, [Batch or step](locomo.md#batch-or-step)).
+To use it, set `BENCH_DECIDER_BASE_URL` to an OpenAI-compatible endpoint that serves it
+and `BENCH_DECIDER_API_KEY` to its key; set `BENCH_DECIDER_MODEL` only to run another
+model. LoCoMo's decider is on OpenRouter: `BENCH_DECIDER_BASE_URL=https://openrouter.ai/api/v1`
+with your OpenRouter key; its configs run it with thinking off. Without an endpoint the extraction model decides, and the run
+says it is not the published setup. The run reaches it as EverOS's `[llm.decider]`, and
+checks that it answers before the first question.
+
+**Optional -- self-hosted embedding.** Set `EVEROS_EMBEDDING__BASE_URL` to your server,
+`EVEROS_EMBEDDING__MODEL` to the model name it serves, and `EVEROS_EMBEDDING__API_KEY`
+to any non-empty value. The model must return at least 1024 dimensions (EverOS's
+`[embedding] dim`); a narrower one is refused when the server starts.
+
+**Done when** the lines under `REQUIRED` in `benchmarks/.env` each have a value (a
+provider key may stay empty when no method you run needs it). Step 4 checks them
+again: a missing one stops the run with `Not started -- nothing has been spent yet`
+and names the variable.
+
+## 4. Run
+
+Start with the smoke test:
+
+```bash
+DATASET=locomo bash benchmarks/reproduce.sh --smoke
+```
+
+A smoke run ingests the first 50 messages of conversation 0, answers up to 10 sampled
+questions (LongMemEval has one question per conversation, so one) and judges each
+once. It exercises every stage end to end; its score is not comparable to
+[Results](#results), and `report.txt` says so on its first lines. Use it to check
+the setup and to watch what one conversation costs with your provider before a full
+run. The report counts answer and judge tokens only; extraction and embedding usage
+shows on your providers' dashboards.
+
+What a smoke score can tell you depends on the benchmark. On LoCoMo the sampled
+questions mostly cite the first sessions (9 of 10 cite only the first 50 messages),
+so the score is roughly meaningful. On LongMemEval, EverMemBench and SubtleMemory the
+sampled questions' evidence lies past the first 50 messages, so expect a low smoke
+score there; it shows the pipeline works, not how well it retrieves.
+
+Before ADD, the run checks, in order:
+
+1. the data path exists and every key its retrieval method needs is set -- before any
+   server starts; a pass prints `Preflight: data and keys ready`;
+2. each EverOS server it started reports the providers that method needs (embedding;
+   rerank too for `agentic`) -- before ADD writes anything; a pass prints
+   `Embedding answered on 1 server(s)` (and `Rerank configured ...`). A `keyword` run
+   needs neither and skips this.
+
+Either check failing stops the run with a message naming the fix. One line is expected
+on a default smoke run and is not a problem: `--servers 10 exceeds 1 conversation(s);
+using 1`.
+
+**Done when** `benchmarks/results/LoCoMo/locomo_smoke/report.txt` exists. Results go to
+`benchmarks/results/<Dataset>/<RUN>/`, where `<Dataset>` is `LoCoMo`, `LongMemEval`,
+`EverMemBench` or `SubtleMemory`, and `RUN` is the dataset name for a full run,
+`<dataset>_conv<CONV>` for a slice, with `_smoke` appended for a smoke run -- so a smoke
+store never shares a directory with a real run. A results directory also refuses to
+resume a run that ingests a different number of messages than the one that built it.
+
+Then the full run:
+
+```bash
+DATASET=locomo bash benchmarks/reproduce.sh
+```
+
+| Variable | Default | Values |
 |---|---|---|
-| 1 | single-hop | Direct fact retrieval from one episode |
-| 2 | multi-hop | Reasoning across multiple episodes |
-| 3 | open-domain | General knowledge grounded in conversation |
-| 4 | temporal | Time-sensitive questions requiring date reasoning |
+| `DATASET` | `locomo` | `locomo` \| `locomo-step` \| `longmemeval` \| `subtlememory` \| `evermembench` |
+| `CONV` | `all` (with `--smoke`: conversation 0) | conversation indices |
+| `STAGES` | `add search answer judge` | any subset, in order |
+| `RUN` | derived | result directory name |
 
-Category 5 (adversarial — questions with no answer in the conversation) is
-excluded from evaluation.
+Any `run.py` flag can follow the command; see [run.py flags](#runpy-flags).
+`run.py`, which `reproduce.sh` calls, starts and stops its own EverOS servers: the
+config's `servers`, capped at the number of conversations. Each is an independent
+EverOS instance with its own store, and the conversations are sharded across them
+(conversation `c` goes to server `c mod N`). EverOS itself runs one process per store,
+so this is parallelism across separate stores, not one deployment scaled out.
+`--servers N` changes how fast a run goes, not its result.
+Several runs can go at once, on any mix of benchmarks: each uses only the servers it
+starts, so two runs never share a store.
 
-### Run isolation
+`locomo-step` is LoCoMo with step boundary detection and prompt-only replies on every
+EverOS call: `configs/locomo-step.toml` is `locomo.toml` with those two server settings
+changed. See [Batch or step](locomo.md#batch-or-step) for what each one costs and scores.
 
-Each benchmark run is scoped by three identifiers:
+Without the wrapper, the same smoke test is:
 
-| Scope | Value | Purpose |
+```bash
+uv run python benchmarks/run.py locomo --run-name locomo_smoke --smoke
+```
+
+`run.py` loads `benchmarks/.env` itself, before it reads the config, so the
+`BENCH_*` variables there apply to a direct run too.
+
+| Stage | Action |
+|---|---|
+| ADD | streams conversations into EverOS, which extracts memories |
+| SEARCH | one retrieval per question; records the injected episodes |
+| ANSWER | answers each question from those episodes |
+| JUDGE | grades each answer against the reference; with a gold audit, also re-judges the disputed questions (see [Two scores per run](#two-scores-per-run)) |
+
+Each stage appends per-conversation JSONL and skips entries already present, so
+rerunning the same command resumes an interrupted run.
+
+### Scoring another retrieval method on stores you built
+
+A run's stores serve any retrieval method without ingesting again. Give each method a
+run of its own, skip ADD, and point it at the stores:
+
+```bash
+DATASET=locomo RUN=locomo_hybrid STAGES="search answer judge" \
+  bash benchmarks/reproduce.sh --everos-root benchmarks/results/LoCoMo/locomo/store \
+  --methods hybrid
+```
+
+With a fleet, `--everos-root` names the base and the run reads `store_s0` ..
+`store_s<N-1>` next to it; a search-only run leaves the stores unchanged. Use the
+`DATASET` the stores were built with (`locomo-step` for a step store) and a new `RUN`
+for each method: rerun with other search settings, a results directory archives its
+earlier search, answer and judge files as `*.superseded.jsonl`.
+
+### When something stops the run
+
+| Message | What to do |
+|---|---|
+| `benchmarks/.env not found.` | `cp benchmarks/.env.example benchmarks/.env`, then fill in the keys under `REQUIRED` |
+| `.venv not found` | `uv sync` |
+| `Not started -- nothing has been spent yet. Fix these first:` | each line names a missing dataset (with its download command) or an unset key |
+| `The embedding service did not answer the startup probe` | check `EVEROS_EMBEDDING__BASE_URL` / `__MODEL` / `__API_KEY`, or run `--methods keyword`; `grep embedding_` on the server log it names shows the server's reason |
+| `No rerank provider is configured` | set `EVEROS_RERANK__API_KEY`, or choose a method other than `agentic` |
+| `decider ... did not answer` | the decider of an `llm_multiround` run refused the probe request; the message says why. See the decider option in [3. Configure](#3-configure) |
+| `llm_multiround round(s) fell back to a fixed core` | the decider failed on those rounds; the server log's `llm_multiround_decider_error` lines say why. Fix that, then search again under a new `RUN` |
+| `decider  no endpoint for ...` | a warning, not an error (`llm_multiround` only): the run continues on the extraction model and its score is not comparable to [Results](#results) |
+| `Refusing to start: these stores already hold memories` | delete the listed store for a clean run, or pass `--reuse-store` |
+| `No SubtleMemory personas under ...` | `bash benchmarks/download_data.sh subtlememory` |
+
+## 5. Output
+
+```
+benchmarks/results/<Dataset>/<run>/
+├── report.txt            summary; its first lines flag a smoke or trimmed run
+├── report.json           machine-readable summary
+├── run_spec.json         models served, endpoints, package versions, knobs
+├── store/                built by ADD with one server (each holds its server.log)
+├── store_s0/ .. store_s<N-1>/   instead, with N servers: one store per server
+├── conv<N>/
+│   ├── add.done          marker: ADD finished for this conversation
+│   ├── search_<method>.jsonl     e.g. search_agentic.jsonl
+│   ├── answer_<method>.jsonl
+│   ├── judge_<method>.jsonl
+│   └── rejudge_<method>.jsonl    the disputed questions, judged against the audit
+└── traces/               per-round retrieval traces
+```
+
+`run_spec.json` records the models actually served -- the decider as EverOS
+resolves it, with each setting's effective value and the section it came from
+(`extra`'s header and query values masked) -- the `everalgo` package versions, which
+determine what a store contains, and whether the run was a smoke or trimmed one
+(`smoke`, `max_messages`). The stores are absent here only when `--everos-root`
+pointed somewhere else; the run prints their location as `store`.
+
+### Two scores per run
+
+`report.txt`, `report.json` and the terminal summary give each method two accuracies
+side by side, overall and per category:
+
+| Line | Grades | Use it for |
 |---|---|---|
-| `app_id` | `locomo_benchmark` | Fixed; separates benchmark data from production |
-| `project_id` | `--run-name` value | Per-experiment isolation |
-| `owner_id` | `<speaker>_conv<N>` | Per-conversation memory partition |
+| `Accuracy` | every answer against the dataset's gold | comparing with other systems' published results, which use it |
+| `Re-judged` | the same answers, with the questions a third-party audit disputes graded against the audit's corrected answers | the LoCoMo numbers in [Results](#results) (marked \*): a question with a wrong gold answer measures the dataset, not the system |
 
-Two runs with the **same** `--run-name` share the same memory corpus —
-useful when re-running later stages, but problematic if you want a clean
-ingest. Use distinct names (e.g. `locomo-agentic`, `locomo-hybrid`) for
-independent experiments.
+Re-judging changes only the gold: nothing is searched or answered again, and the
+disputed answers are graded by the same judge model, the same number of times, with
+the same majority vote. JUDGE writes them to `rejudge_<method>.jsonl` and skips the
+ones already there; a run judged before the audit was downloaded gets them by
+rerunning `--stages judge`, which judges only the disputed questions. Until every
+disputed question has been re-judged, the report gives no `Re-judged` number and
+says how many are missing.
 
-### Stage independence
+For LoCoMo the audit is [dial481/locomo-audit](https://github.com/dial481/locomo-audit)
+`errors.json`: 99 of the 1,540 questions have a wrong, ambiguous or unsupported gold
+answer, each with a corrected one. Entries that only correct the evidence pointer
+keep their gold and are not re-judged. `download_data.sh locomo` fetches the file
+next to the dataset, pinned to the commit it was read at; like LoCoMo it is licensed
+CC BY-NC 4.0. Without the file the run goes on and the report says it was not
+re-judged. The other three benchmarks have no audit, and their reports say so on the
+`Re-judged` line.
 
-Each stage reads from and writes to JSONL files in `conv<N>/`. This means:
+LoCoMo judges every question three times and grades by majority vote (`[judge] runs`
+in `benchmarks/configs/<dataset>.toml`); `Mean accuracy` averages the passes, so a
+gap between it and `Accuracy` is judge noise. `--smoke` keeps a single pass.
 
-- `--stages search` reads from the EverOS server (requires prior `add`).
-- `--stages answer` reads `search_<method>.jsonl` (requires prior `search`).
-- `--stages judge` reads `answer_<method>.jsonl` (requires prior `answer`).
+### Cleaning up
 
-You can swap the judge model and re-run `--stages judge` without touching
-ingest or search.
+Everything a run writes is in its results directory, so deleting that directory
+removes the stores, logs, traces and reports in one go. Outside it, a run leaves:
 
-### Smoke mode
-
-`--smoke` is a **pipeline sanity check**, not a scored run. It forces:
-
-- 2 conversations (conv 0, 1) running in parallel
-- First 50 messages each (across however many sessions that covers)
-- 10 QA pairs per conversation, stratified-sampled to cover all categories
-- `judge_runs=1` (no majority vote)
-
-Use it to verify end-to-end connectivity before committing to a full run.
-
-### Runtime estimates
-
-Rough estimates with default settings (varies by provider latency):
-
-| Scope | Time | Token cost (approx.) |
+| What | Where | What to do |
 |---|---|---|
-| Smoke | 2–5 min | ~80k tokens |
-| Single conv (full) | 15–30 min | ~1M tokens |
-| Full 10-conv run | 2–4 hours | ~10M tokens |
+| Downloaded datasets | `benchmarks/data/` | keep for the next run, or delete (keep `.gitkeep`) |
+| Your keys | `benchmarks/.env` | delete when done, or keep it private |
+| NLTK data | `.venv/nltk_data/` | goes with `.venv` |
+| Stray servers | processes, only if `run.py` was killed with `kill -9` | find them, then stop them by PID |
 
-The `add` + `wait_ready` phase dominates wall-clock time; LLM calls
-(answer + judge) dominate token cost.
+`benchmarks/results/`, `benchmarks/data/` and `benchmarks/.env` are git-ignored.
 
-### Troubleshooting
+```bash
+rm -rf benchmarks/results/LoCoMo/locomo_smoke        # one run
+rm -rf benchmarks/results                            # every run
+find benchmarks/data -mindepth 1 ! -name .gitkeep -delete
+rm -f benchmarks/.env
+ps -eo pid,command | grep "[e]veros server start"    # stray servers, if any
+```
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| `Connection refused` on run | EverOS server not running | `everos server start` |
-| `ANSWER_API_KEY not set` | Missing `.env` | Copy `.env.example` → `.env`, fill keys |
-| `Timeout after 1800s` in wait_ready | Cascade/OME still processing | Increase `cascade_timeout` in config.toml or check server logs |
-| `OME task(s) failed` warning | OME strategy crashed | Check `everos cascade status`; data may be incomplete |
-| `Missing search_*.jsonl` | Running `answer` without prior `search` | Add `search` to `--stages` or run it first |
-| `Too many open files (os error 24)` | LanceDB FD exhaustion from concurrent searches | Lower `search_concurrency` in config.toml (agentic needs more FDs per query) or raise `ulimit -n` |
-| Low accuracy across all categories | Embedding/rerank not configured | Verify `everos.toml` has working embedding + rerank providers |
-| `conv<N>/error.log` exists | Unhandled exception in that conversation | Read the traceback; other conversations are unaffected |
+---
+
+## run.py flags
+
+| Flag | Meaning |
+|---|---|
+| `--conv` | conversation indices, or `all` |
+| `--stages` | any of `add search answer judge` |
+| `--everos-root` | store to use; default `<results>/<run>/store` (or the `store_s<i>` a fleet built) |
+| `--servers` | independent EverOS instances to start, one store each, with conversations sharded across them; default from the config, capped at the number of conversations |
+| `--results-root` | output root; default `benchmarks/results/<Dataset>` |
+| `--data-path` | dataset path for one run |
+| `--methods` | `agentic` \| `llm_multiround` \| `hybrid` \| `vector` \| `keyword` |
+| `--answer-model` / `--judge-model` | model override for one run |
+| `--decider-model` / `--decider-base-url` | decider for one run; the URL must serve the model |
+| `--smoke` | conversation 0 unless `--conv`; first 50 messages and up to 10 sampled questions per conversation, one judge pass |
+| `--max-messages` | ingest at most N messages per conversation, without sampling questions |
+| `--reuse-store` | add into a store that already holds memories |

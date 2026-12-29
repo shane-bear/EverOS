@@ -1,8 +1,8 @@
 """everos CLI root entry point.
 
-Exposed as the ``everos`` console script in ``pyproject.toml``. Subcommand
-groups live under :mod:`everos.entrypoints.cli.commands` and are registered
-here.
+The console launcher invokes this Typer app after configuring the process.
+Subcommand groups live under :mod:`everos.entrypoints.cli.commands` and are
+registered here. Importing ``app`` for in-process use does not run the launcher.
 
 CLI subcommands run **in-process** — they call into the service layer
 directly rather than through the HTTP API. The HTTP API and CLI are two
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import typer
 
-from .commands import cascade, config_cmd, demo, init_cmd, server
+from .commands import cascade, config, demo, init, server
 
 app = typer.Typer(
     name="everos",
@@ -24,13 +24,15 @@ app = typer.Typer(
 
 app.add_typer(server.app, name="server")
 app.add_typer(cascade.app, name="cascade")
-app.add_typer(config_cmd.app, name="config")
+app.add_typer(config.app, name="config")
 
 # ``init`` is a top-level leaf command (not a Typer group) — match the
 # idiomatic ``alembic init`` / ``django-admin startproject`` shape.
-init_cmd.register(app)
+init.register(app)
 demo.register(app)
 
 
 if __name__ == "__main__":
-    app()
+    from everos.entrypoints.cli.launcher import main
+
+    main()

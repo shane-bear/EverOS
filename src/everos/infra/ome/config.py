@@ -12,12 +12,6 @@ from typing import Annotated, Self
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from everos.core.persistence.memory_root import MemoryRoot
-
-
-def _default_jobstore_path() -> Path:
-    return MemoryRoot.resolve().ome_db
-
 
 class CounterOverride(BaseModel):
     """TOML override for a strategy's Counter gate (per-key None means keep)."""
@@ -79,10 +73,9 @@ class OMEConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     jobstore_path: Path = Field(
-        default_factory=_default_jobstore_path,
         description="SQLite DB path holding OME's own state (run records, "
-        "counter store, idle store). Defaults to "
-        "``MemoryRoot.resolve().ome_db`` (``<memory-root>/.index/sqlite/ome.db``).",
+        "counter store, idle store). The application passes the memory "
+        "root's ``ome_db`` (``<memory-root>/.index/sqlite/ome.db``).",
     )
     aps_jobstore_path: Path | None = Field(
         default=None,
@@ -97,15 +90,38 @@ class OMEConfig(BaseModel):
         Field(
             gt=0,
             description="Engine-wide cap on concurrent strategy invocations "
-            "(asyncio.Semaphore in Runner).",
+            "(asyncio.Semaphore in Runner). The application passes "
+            "``[ome] max_concurrent_runs``. The default suits an interactive "
+            "install; a bulk ingest of many conversations is throttled by it long "
+            "before the machine is, since each slot spends almost all its time "
+            "waiting on a remote extraction call rather than using CPU.",
         ),
     ] = 20
+    run_timeout_seconds: Annotated[
+        float | None,
+        Field(
+            description="Wall-clock ceiling on one strategy attempt; None "
+            "disables it. The application passes ``[ome] run_timeout_seconds``. "
+            "Without a ceiling, a coroutine parked on an "
+            "await that carries no deadline of its own -- an asyncio.Lock held "
+            "by another stuck coroutine, a connection-pool wait -- keeps its "
+            "max_concurrent_runs slot forever: it never raises, so it never "
+            "retries, and its record stays RUNNING. Enough of them and the "
+            "engine runs nothing at all, observed with 60 of 64 slots parked on "
+            "one lock, starving every other strategy for 6.7 hours until it was "
+            "killed by hand. Crash recovery does not cover this -- it reclaims "
+            "orphans from a PREVIOUS process at startup, not live coroutines in "
+            "this one. The 30-minute default is a deadlock backstop, not a "
+            "latency target; killing slow-but-healthy work would trade a stall "
+            "for lost extractions.",
+        ),
+    ] = 1800.0
     max_retries: Annotated[
         int,
         Field(
             ge=0,
             description="Default retry budget per run, overridable via "
-            "@offline_strategy(max_retries=...) or StrategyOverride.max_retries. "
+            "StrategySpec(max_retries=...) or StrategyOverride.max_retries. "
             "0 disables retries.",
         ),
     ] = 1
@@ -142,29 +158,22 @@ class OMEConfig(BaseModel):
         int,
         Field(
             gt=0,
-            description="Per-strategy RunRecord ring-buffer size; oldest "
-            "entries are pruned on insert.",
+            description="Per-strategy completed-attempt history size; oldest "
+            "finished entries are pruned on completion. RUNNING recovery "
+            "records are always retained.",
         ),
     ] = 1000
-    crash_recovery_timeout_seconds: Annotated[
-        int,
-        Field(
-            gt=0,
-            description="A run lingering in RUNNING longer than this is "
-            "treated as crashed, marked CRASHED, and re-enqueued with a "
-            "fresh run_id.",
-        ),
-    ] = 1800
     crash_recovery_enabled: bool = Field(
         default=True,
         description=(
             "Run ``OfflineEngine._run_crash_recovery`` on ``engine.start()``. "
             "Default ``True`` — the primary server engine "
-            "(``service.memorize._get_engine``) needs to resume its own "
+            "(built by ``service.bootstrap``) needs to resume its own "
             "prior sessions' RUNNING work after a crash / restart. "
             "Set to ``False`` for one-shot engines that share the jobstore "
-            "path (e.g. ``memory.cascade._backfill._build_cluster_engine`` "
-            "and ``_build_skill_engine``). Those engines register only the "
+            "path (e.g. backfill's replay engines, built by "
+            "``everos.service.bootstrap.build_replay_engine``). Those "
+            "engines register only the "
             "Phase 2/3 subset of strategies; if they ran crash recovery on "
             "startup they would re-enqueue the server's stale RUNNING rows "
             "into their own APS scheduler, whose registry doesn't know "

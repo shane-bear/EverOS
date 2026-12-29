@@ -18,6 +18,11 @@ everos server start
 
 ## Configuration Files
 
+Linux CLI processes use a default glibc arena limit of two. This is configured
+before interpreter startup, outside the TOML/`.env` settings below. See
+[Linux allocator default](cli.md#linux-allocator-default) for overrides and
+direct Uvicorn/Python usage.
+
 ### `everos.toml` — Application Settings
 
 Located at `<root>/everos.toml`. Controls all application behavior: API
@@ -71,7 +76,7 @@ everos init --root /data/everos
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `timezone` | string | `"UTC"` | Effective timezone for date buckets and timestamps. Validated against `zoneinfo.ZoneInfo`. |
+| `timezone` | string | `"UTC"` | Effective timezone for date buckets and timestamps, and the zone message times are shown to the model in during extraction (boundary detection, episode, summary, atomic facts, profile) and agentic search. Validated against `zoneinfo.ZoneInfo`. |
 
 ### `[api]`
 
@@ -79,6 +84,8 @@ everos init --root /data/everos
 |---|---|---|---|
 | `host` | string | `"127.0.0.1"` | HTTP server bind address. |
 | `port` | int | `8000` | HTTP server bind port (1–65535). |
+| `allowed_hosts` | list[string] | `[]` | Public domain names the server is reached under, such as a reverse proxy's. A request whose `Host` is any other public domain is refused with `403 CROSS_SITE_REFUSED`, which stops DNS rebinding. IP addresses, single-label names (a compose service, or a k8s service in the same namespace) and names under `localhost` / `internal` / `test` / `invalid` / `home.arpa` are always accepted; `"*"` accepts any. Other private names must be listed: a k8s name with its namespace (`everos.ns.svc.cluster.local`) and mDNS `.local` names, which any machine on the LAN can answer for. List bare names: an entry with a scheme, path or port fails at startup. |
+| `cors_origins` | list[string] | `[]` | Browser origins (`scheme://host[:port]`) allowed to call the API from another site, such as a local web UI. A request carrying any other site's `Origin` is refused with `403 CROSS_SITE_REFUSED`; curl, SDKs, MCP and the plugins send no `Origin` and are unaffected. A listed origin can use every route, purge included, so list only web UIs you trust. `"*"` fails at startup: with no authentication it would let every site read, write and purge memories. Entries are compared as browsers send them (lower case, no default port); one with a path, query, fragment or userinfo fails at startup. |
 
 ### `[sqlite]`
 
@@ -97,7 +104,59 @@ everos init --root /data/everos
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `read_consistency_seconds` | float \| null | `null` | Read consistency interval. `null` = no check, `0` = strict, `>0` = eventual. |
-| `index_cache_size_bytes` | int | `16777216` | Upper bound on LanceDB index cache (16 MB default). |
+| `max_concurrent_queries` | int | `32` | Search queries (keyword, vector, filtered scan) one process runs on LanceDB at once; the rest wait for a slot. Bounds the files a burst of searches holds open and the result conversion it puts on the event loop. A query holding a slot also waits (up to 10 s) while the process holds 75% of its open-file soft limit. Metrics: `everos_lancedb_query_wait_seconds` (both waits), `everos_lancedb_queries_in_flight`, `everos_lancedb_fd_headroom_waits_total`. |
+| `index_cache_size_bytes` | int \| null | `null` (auto) | Upper bound on LanceDB's index cache. Unset: 64 MB when the process's open-file soft limit is at least 8192 (`everos server start` raises it to 32768 where the hard limit allows), else 16 MB; the cap bounds the descriptors stale index readers hold. Set a value to pin it. |
+
+### `[index]`
+
+The derived vector/BM25 index is rebuildable; Markdown remains the source of
+truth regardless of backend.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `backend` | string | `"lancedb"` | Index implementation: `lancedb` or `milvus`. |
+
+### `[tokenizer]`
+
+The keyword (BM25) tokenizer. Indexing and search share one instance, because
+the stored token columns only match queries tokenized the same way: changing
+`name` requires rebuilding the index (`everos cascade rebuild`).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | `"jieba"` | `jieba`: mixed Chinese / English text. `nltk`: the keyword pipeline of the EverAlgo LoCoMo harness (lowercase, NLTK `word_tokenize`, alphabetic tokens of two or more characters, NLTK English stopwords, Porter stemming); English only, and digits never become tokens. |
+
+`nltk` needs the optional package and its data, and downloads nothing at
+runtime; a missing piece stops startup with the command that installs it:
+
+```bash
+pip install "everos[nltk]"
+python -m nltk.downloader punkt_tab stopwords
+```
+
+On Linux and macOS, NLTK 3.10 and later will not read data that another
+account could write (a group or world write bit, or another owner), and that
+data then reads as missing. Keep the data directory private to its owner
+(`chmod -R go-w <dir>`); the startup error names the directory when this is
+the cause.
+
+The LanceDB keyword index lowercases, Snowball-stems and ASCII-folds tokens on
+both the indexed and the query side, so on that backend `nltk` tokens are
+stemmed a second time; matching stays symmetric.
+
+### `[milvus]`
+
+Used only when `index.backend = "milvus"`. Install the optional client with
+`pip install "everos[milvus]"`. EverOS supports a remote Milvus Server or
+Zilliz Cloud endpoint; a Milvus Lite filesystem path is rejected.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `uri` | string | `""` | Milvus Server or Zilliz Cloud URI. |
+| `token` | string | `""` | Authentication token, when required. |
+| `db_name` | string | `""` | Optional Milvus database name. |
+| `consistency_level` | string | `"Session"` | Milvus consistency level used by collections. |
+| `collection_prefix` | string | `"everos"` | Prefix for the seven derived-index collections. Give every memory root its own prefix: roots that share one share the collections, and a purge in one deletes the other's rows at any scope. |
 
 ### `[llm]`
 
@@ -106,6 +165,198 @@ everos init --root /data/everos
 | `model` | string | `"gpt-4.1-mini"` | No | LLM model identifier. |
 | `api_key` | string | — | **Yes** | API key for the LLM provider. |
 | `base_url` | string | — | No | Custom endpoint URL (OpenAI-compatible). |
+| `timeout_seconds` | float | `60.0` | No | Deadline of one request. One add or flush may spend up to `(invalid_reply_retries + truncated_reply_retries + 1) × timeout_seconds` per extraction call plus the client's own retries, so size reverse-proxy and client timeouts accordingly; raise it for slow self-hosted endpoints. |
+| `invalid_reply_retries` | int | `1` | No | Extra attempts of the identical request after a reply that fails validation. |
+| `truncated_reply_retries` | int | `1` | No | Extra attempts of the identical request after a reply that reached the output cap (`finish_reason` `length`), counted apart from `invalid_reply_retries`. A runaway generation usually finishes when sent again; a reply long by nature reaches the cap again and needs a larger `max_tokens`, which no retry raises. A reply blocked by `content_filter` is never resent. |
+| `response_format_mode` | string | `"json_schema"` | No | How the reply format is requested: `json_schema` (strict schema), `json_object` (JSON mode) or `prompt_only`. |
+| `extra` | table | `{}` | No | Provider-specific request fields merged into every call. Non-standard fields must sit under `extra_body` (the OpenAI SDK rejects unknown top-level names). |
+| `temperature` | float | unset | No | Sent only when a call names none; unset, the request carries no temperature. A default, never an override: agentic search keeps the temperatures it sets per call. |
+| `max_tokens` | int | unset | No | Output cap sent only when a call names none; unset, the request carries none. A reasoning model bills its thinking against it. |
+| `sdk_max_retries` | int | unset | No | Transport retries inside the OpenAI SDK; unset keeps the SDK default. They multiply with `invalid_reply_retries` and `truncated_reply_retries`. |
+
+`[llm]` is the only LLM section you need: every task below uses it unless its
+own section says otherwise. `[llm]` and its task sections reject unknown keys
+-- a typo fails startup with the list of valid names, instead of being ignored
+while the task quietly keeps `[llm]`'s model.
+
+#### NVIDIA NIM
+
+[NVIDIA NIM](https://build.nvidia.com/) serves an OpenAI-compatible Chat
+Completions API, so it plugs into `[llm]` like OpenRouter does: set the model,
+key, and base URL. Model ids use the `<publisher>/<model>` form; pick one from
+the endpoint's `/models` list.
+
+```toml
+[llm]
+model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+api_key = "<NVIDIA_API_KEY>"
+base_url = "https://integrate.api.nvidia.com/v1"
+```
+
+Or keep the key out of the file and pass your `NVIDIA_API_KEY` through the
+environment:
+
+```bash
+export EVEROS_LLM__API_KEY="$NVIDIA_API_KEY"
+export EVEROS_LLM__BASE_URL=https://integrate.api.nvidia.com/v1
+export EVEROS_LLM__MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b
+```
+
+Other hosted models you can use include `nvidia/nemotron-3-ultra-550b-a55b`
+and `nvidia/nemotron-3.5-lightning-30b-a3b`. For a self-hosted NIM, point
+`base_url` at your deployment instead (for example
+`http://localhost:8000/v1`) and set `model` to the id it serves.
+
+The default `response_format_mode = "json_schema"` sends a strict JSON schema
+with every extraction call. If your NIM model rejects or ignores it, set
+`response_format_mode = "json_object"`, or `"prompt_only"` as the last resort.
+
+### `[llm.<task>]`
+
+Each place EverOS calls an LLM is a *task*. An optional `[llm.<task>]` section
+sets any `[llm]` field for that one task.
+
+**Inheritance, one rule:** each field is decided on its own. A field the task
+section sets is used; a field it leaves out comes from `[llm]`. So a section
+that names only `model` keeps `[llm]`'s endpoint, key and `extra`. `extra` is
+one value: written, it replaces `[llm].extra` whole -- never merged key by key,
+because a key meant for one gateway can be rejected by another, and a merge
+would carry it across silently. A blank `model`, `api_key` or `base_url`
+inherits too, so a template's `api_key = ""` cannot mask `[llm]`'s key.
+
+| Task | What it calls the model for |
+|---|---|
+| `boundary` | Cutting a session's messages into memcells (user and agent tracks) |
+| `language` | Naming each memcell's conversation language, which its episode and everything extracted from it are written in |
+| `episode` | Extracting each memcell's episode |
+| `summary` | The episode's display summary, written offline from the stored episode (`summarize_episode`) |
+| `atomic_fact` | Atomic-fact extraction |
+| `profile` | User-profile extraction |
+| `reflection` | Episode reflection |
+| `agent_case` | Agent-case extraction, and the case gate when `[agent_memory] case_gate_enabled` |
+| `agent_skill` | Agent-skill extraction and skill clustering |
+| `knowledge` | Topic extraction from uploaded knowledge documents |
+| `search` | Search-time calls: agentic retrieval and the LLM rerank lane |
+| `decider` | The multi-round retrieval decider (`llm_multiround`) |
+
+LoCoMo accuracy and write / search latency for several models per stage are in
+[benchmarks/locomo.md](../benchmarks/locomo.md#results-by-model-and-retrieval-method).
+
+The task names are a stable interface. Environment variables nest one more
+level: `EVEROS_LLM__<TASK>__<FIELD>`, e.g. `EVEROS_LLM__BOUNDARY__MODEL`.
+`everos config show` prints what every task resolves to -- model, endpoint host
+and the section each field came from -- and the server logs the same at
+startup (`llm.task.resolved`; the key is never printed).
+
+**The language task's own defaults.** The language call runs in the write
+path, once per memcell before its episode, and its reply is one word. When
+`[llm.language]` leaves these fields unset, they take the language task's own
+values instead of `[llm]`'s:
+
+| Field | Language default | Why |
+|---|---|---|
+| `temperature` | `0.0` | The same conversation is named the same way every time. |
+| `max_tokens` | `64` | The reply is one label; a model that thinks before it answers runs out, so give this task a model with thinking off. |
+| `timeout_seconds` | `3.0` | A synchronous `/add` waits for it. A call that runs out of time only leaves the language to the episode model. |
+| `sdk_max_retries` | `0` | The timeout is the whole wait. |
+| `invalid_reply_retries` | `0` | An unusable reply is given up, as a timeout is. |
+
+**The decider's own defaults.** The decider runs inside a search request, so
+the time and retry budget of one round is bounded by the caller waiting on it,
+not by `[llm]`'s background-extraction values. These three fields, when
+`[llm.decider]` leaves them unset, take the decider's own values instead of
+`[llm]`'s:
+
+| Field | Decider default | Why |
+|---|---|---|
+| `timeout_seconds` | `60.0` | A slow extraction endpoint must not stretch every search round. |
+| `sdk_max_retries` | `0` | `[decider] retries` already retries; SDK retries would multiply with it. |
+| `invalid_reply_retries` | `1` | A raised `[llm]` value does not carry over: `[decider] retries` already covers an unusable reply. |
+
+Every other decider field inherits `[llm]` like any task. The decider always
+gets a client of its own; tasks that resolve to the same settings share one.
+
+**Deprecated: the LLM keys of `[decider]`.** `[decider]` keeps the multi-round
+loop tuning (`max_rounds`, `seed_topk`, ...). Its former LLM keys -- `model`,
+`api_key`, `base_url`, `timeout_seconds`, `extra`, `max_tokens`,
+`sdk_max_retries`, `response_format_mode`, `invalid_reply_retries`, and their
+`EVEROS_DECIDER__*` variables -- are still read: each one set applies to the
+decider unless `[llm.decider]` sets the same field, and startup logs a
+deprecation warning. Move them to `[llm.decider]` (`EVEROS_LLM__DECIDER__*`).
+
+#### Recipes
+
+One model for everything -- configure `[llm]` only:
+
+```toml
+[llm]
+model = "openai/gpt-4.1-mini"
+api_key = "sk-..."
+base_url = "https://openrouter.ai/api/v1"
+```
+
+A cheaper model for boundary detection, the strong one for everything else:
+
+```toml
+[llm]
+model = "openai/gpt-4.1-mini"
+api_key = "sk-..."
+base_url = "https://openrouter.ai/api/v1"
+
+[llm.boundary]
+model = "openai/gpt-4.1-nano"
+```
+
+A reasoning model for the profile (recommended). The everalgo profile
+evaluation ran `claude-haiku-5-5` with thinking on at its default effort, at
+about 28s median and 41s p90 per call, so give it a longer deadline than
+`[llm]`'s 60s; switch thinking on through `extra` as your gateway names it and
+leave the effort at the gateway's default:
+
+```toml
+[llm.profile]
+model = "<a reasoning model>"
+timeout_seconds = 240.0
+```
+
+Keep private extraction on a local endpoint (the section names its own
+endpoint and key; nothing else changes):
+
+```toml
+[llm.profile]
+model = "qwen3-32b"
+base_url = "http://localhost:8000/v1"
+api_key = "local"
+
+[llm.atomic_fact]
+model = "qwen3-32b"
+base_url = "http://localhost:8000/v1"
+api_key = "local"
+```
+
+Force a request field on every task -- set it once in `[llm]`; each task
+inherits it unless it writes its own `extra`, which replaces it:
+
+```toml
+[llm]
+extra = { extra_body = { chat_template_kwargs = { enable_thinking = false } } }
+
+[llm.search]                       # another gateway, which rejects that field
+model = "gpt-4.1-mini"
+base_url = "https://api.openai.com/v1"
+api_key = "sk-..."
+extra = {}
+```
+
+### `[profile]`
+
+User-profile extraction: how many episodes one call folds. Its LLM is `[llm.profile]` (see the recipes above).
+
+Episodes are folded one owner at a time. A run folds the episode that triggered it together with that owner's newer episodes still waiting (up to `max_episodes_per_call` in all), and the runs of those episodes then end without a call. A burst of episodes for one owner, such as a bulk import, therefore drains in about `1 / max_episodes_per_call` of the calls, and runs queued behind a slow model stay within `[ome] run_timeout_seconds`.
+
+| Field | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `max_episodes_per_call` | int | `10` | No | Most episodes one extraction call folds, the triggering one included; `1` folds each alone. |
 
 For coding-agent memory on [OpenCode Go](https://opencode.ai/docs/go/), set
 `EVEROS_LLM__BASE_URL=https://opencode.ai/inference/go/openai/v1`,
@@ -119,11 +370,11 @@ use the request ID. Do not set one global session header for the service.
 
 | Field | Type | Default | Required | Description |
 |---|---|---|---|---|
-| `model` | string | `"google/gemini-3-flash-preview"` | No | Multimodal parsing model. |
+| `model` | string | `"google/gemini-3.8-flash"` | No | Multimodal parsing model. |
 | `api_key` | string | — | **Yes** | API key. |
 | `base_url` | string | — | No | Custom endpoint URL. |
 | `max_concurrency` | int | `4` | No | Max parallel parsing requests. |
-| `file_uri_allow_dirs` | list[string] | `[]` | No | Allowlisted base dirs for `file://` URIs. Empty = allow any readable file. |
+| `file_uri_allow_dirs` | list[string] | `[]` | No | Base dirs `file://` URIs may be read from. Empty = `file://` URIs are refused. `["/"]` lets any caller read every file the server can, at your own risk; never combine it with a non-loopback `[api] host` such as `0.0.0.0`. |
 | `file_uri_max_bytes` | int | `52428800` | No | Max size (bytes) of a `file://` asset; larger files are rejected. |
 
 ### `[embedding]`
@@ -133,18 +384,94 @@ use the request ID. Do not set one global session header for the service.
 | `model` | string | — | **Yes** | Embedding model identifier. |
 | `api_key` | string | — | **Yes** | API key. |
 | `base_url` | string | — | **Yes** | Embedding endpoint URL. |
+| `dim` | int | `1024` | No | Width of the `vector` column in every index table. See below. |
+| `dimensions` | int | — | No | Server-side truncation width, passed through to the embedding API for models that support it (Matryoshka). Independent of `dim`. |
 | `timeout_seconds` | float | `30.0` | No | Request timeout. |
 | `max_retries` | int | `3` | No | Retry count on failure. |
 | `batch_size` | int | `10` | No | Texts per batch request. |
-| `max_concurrent` | int | `5` | No | Max parallel batch requests. |
+| `max_concurrent` | int | `10` | No | Max parallel batch requests from write paths. |
+| `query_max_concurrent` | int | `16` | No | Separate budget for interactive query embeds, so a search is not queued behind cascade writes. Each hybrid or vector search holds one slot for one embedding call, so the sustainable search rate is about this value divided by the endpoint's per-call latency; lower it if the endpoint is rate-limited. |
+
+`timeout_seconds` bounds one request, and one request carries up to
+`batch_size` texts (the cascade embeds a file's changed entries in one
+batched call). On a slow or serialized local endpoint (CPU Ollama, a single
+GPU) queued batch requests can exceed the timeout: lower `batch_size` and
+`max_concurrent` together, or raise `timeout_seconds`.
+
+#### Vector width (`dim`)
+
+Every index table stores vectors in a fixed-width column, and `dim` is that
+width. The model has to agree with it:
+
+- **Model returns fewer dimensions than `dim`** — startup stops. Nothing could
+  ever be stored, so there is no useful degraded mode. Set `dim` to what the
+  model returns, then run `everos cascade rebuild`: the tables were already
+  created at the old width.
+- **Model returns more than `dim`** — the extra dimensions are **truncated on
+  every write**, and startup warns once. This is lossless only for models
+  trained for it (Matryoshka representation learning); with any other model
+  recall degrades, because a plain prefix of an embedding is not a valid
+  embedding. Either match `dim` to the model or use a Matryoshka model.
+
+  **The shipped default is this case**: `Qwen/Qwen3-Embedding-4B` returns 2560
+  dimensions and the default `dim` is 1024, so a default install sees this
+  warning at every start. It is Matryoshka-trained, 1024 is one of its
+  published truncation points, and the index compares with cosine distance, so
+  nothing is lost. To silence it, set `dimensions = 1024` so the server returns
+  the shorter vector — but only if your endpoint accepts that parameter; some
+  self-hosted servers reject it outright, which is why it is not the default.
+- **Changing `dim` on an existing index** — startup stops. Vectors of
+  different lengths have no distance between them, so there is nothing to
+  migrate: `everos cascade rebuild` re-embeds from markdown.
+
+- **Downgrading after changing `dim`** — an older EverOS hardcodes 1024, so it
+  refuses to start against a wider or narrower index (`schema drift:
+  type_drift=[...]`), and its `cascade rebuild` rebuilds at 1024 without
+  mentioning it. Set `dim` back to 1024 and rebuild *before* downgrading, or
+  expect to rebuild afterwards.
+
+`dimensions` is a different knob: it asks the *server* to truncate (with
+re-normalisation, which is why it is preferable when the model supports it).
+Tables are still built at `dim`. If both are set and they disagree, startup
+warns and names both values.
+
+The width is measured by one embedding call at startup, with a **5-second
+budget and no retries** — it buys a single integer and sits in front of every
+`everos` command, so it does not inherit `timeout_seconds` × `max_retries`. A
+model that is still loading (a cold local endpoint) can miss that budget: the
+width check is then skipped for that start, the tables are created at `dim`,
+and `/health` reports `embed: false` until the next restart. Start the model
+first, or restart once it is up.
+
+#### Changing the embedding model
+
+An index remembers which model built it, and startup refuses to open one
+built by a different model -- distances between vectors from two models are
+meaningless, and the failure is otherwise silent: searches simply return
+nothing useful. The recovery is `everos cascade rebuild`, which re-embeds
+every entry from markdown and records the new model.
+
+Deployments with no embedding configured (no `api_key`, for instance) are
+unaffected: nothing is probed, compared, or recorded.
 
 ### `[rerank]`
 
+Every model section names its service by `base_url`. The LLM, multimodal and
+embedding sections need nothing more: their endpoints all speak the
+OpenAI-compatible protocol. Rerank endpoints share no request format, so
+`[rerank]` also takes `provider`, which picks the format `base_url` speaks:
+
+| `provider` | Request | `api_key` |
+|---|---|---|
+| `deepinfra` (default) | `POST {base_url}/{model}`, DeepInfra's inference API; EverOS wraps the query and documents in the Qwen3-Reranker template | Required |
+| `vllm` | `POST {base_url}/rerank` with `model`, `query` and `documents`, an OpenAI-compatible rerank endpoint such as vLLM's | Optional, for a self-hosted server |
+| `dashscope` | `POST {base_url}/api/v1/services/rerank/text-rerank/text-rerank`, DashScope's native text-rerank API for `gte-rerank-v2`; `base_url` is the host, not the `compatible-mode` path | Required |
+
 | Field | Type | Default | Required | Description |
 |---|---|---|---|---|
-| `provider` | string | `"deepinfra"` | No | Rerank provider: `deepinfra` or `vllm`. |
+| `provider` | string | `"deepinfra"` | No | Request format of the rerank endpoint: `deepinfra`, `vllm` or `dashscope` (see above). |
 | `model` | string | — | **Yes** | Reranker model identifier. |
-| `api_key` | string | — | **Yes** | API key. |
+| `api_key` | string | — | Except `vllm` | API key; a self-hosted `vllm` server may take none. |
 | `base_url` | string | — | **Yes** | Rerank endpoint URL. |
 | `timeout_seconds` | float | `30.0` | No | Request timeout. |
 | `max_retries` | int | `3` | No | Retry count on failure. |
@@ -155,15 +482,74 @@ use the request ID. Do not set one global session header for the service.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `hard_token_limit` | int | `65536` | Max tokens before forced boundary. |
-| `hard_msg_limit` | int | `500` | Max messages before forced boundary. |
+| `strategy` | string | `"batch"` | `batch`: one model call per add cuts the whole buffer. `step`: one model call per message decides whether it starts a new episode; chat messages only, so use it with `[memorize] mode = "chat"`. |
+| `hard_token_limit` | int | `65536` | `batch` only: max tokens before a forced boundary. |
+| `hard_msg_limit` | int | `500` | `batch` only: max messages before a forced boundary. |
+
+`step` keeps everalgo's own step limits; every other cutting parameter is
+everalgo's `BoundaryDetector` default.
+
+**Choosing a strategy.** `batch` is faster; `step` scored higher on LoCoMo. Keep
+`batch` unless slower ingest is worth it for chat memory:
+
+| | `batch` (default) | `step` |
+|---|---|---|
+| Boundary calls | one per add (544 for all of LoCoMo) | one per message (about 5,250 for LoCoMo) |
+| LoCoMo ingest, 10 servers | about 4 minutes | about 17–22 minutes |
+| Episodes stored for LoCoMo | about 320 | about 550, each shorter |
+| Agent conversations (tool calls) | supported | chat messages only |
+
+`step`'s lead on LoCoMo is within the benchmark's run-to-run spread of about one
+point. Both scores, and the reply format each config was measured with, are in
+[benchmarks/locomo.md](../benchmarks/locomo.md#batch-or-step).
 
 ### `[memorize]`
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `mode` | string | `"agent"` | Conversation mode: `chat` (user-memory only) or `agent` (user + agent memory). Requires restart. |
-| `session_lock_timeout_seconds` | float | `360.0` | Max wall-clock per memorize() invocation. |
+| `session_lock_timeout_seconds` | float | `360.0` | Max wall-clock per add() / flush() invocation. |
+| `delete_wait_seconds` | float | `10.0` | How long a `/delete` by `session_id` waits for an add() in progress on that session; past it the deletion answers `503 SESSION_BUSY` and deletes nothing. |
+
+### `[memorize.async_queue]`
+
+Bounds and behaviour of the queue behind `async_mode` on `/add` (a `/flush`
+joins it only behind its session's backlog)
+(see [api.md](api.md#asynchronous-mode)).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | Off: new `async_mode` requests run synchronously; rows accepted while on are still delivered, and their sessions keep the ordering rule. |
+| `max_concurrency` | int | `4` | Batches delivered at once, never two from one session: a session's batches run in arrival order, sessions run side by side. `1` serialises everything. |
+| `max_pending_per_session` | int | `50` | Unfinished batches per session; beyond this `/add` and `/flush` answer `429`. |
+| `max_pending_total` | int | `200` | Unfinished batches across all sessions; beyond this the answer is `429`. |
+| `max_payload_bytes` | int | `4194304` | One serialised request body; beyond this the answer is `413`. |
+| `max_failed_payload_bytes` | int | `67108864` | Request bodies kept on `failed` rows (for re-sending), newest first; older failed rows past this total (64 MiB) lose their body within one sweep, the row and its error stay. `0` keeps none. |
+| `scan_interval_seconds` | float | `5.0` | Sweep interval (retention purge, failed-body trim), busy or idle; an enqueue wakes the worker immediately. |
+| `max_attempts` | int | `1` | Delivery attempts per batch before it is marked `failed` and skipped. Keep `1` unless duplicate memcells after a partial failure are acceptable: the pipeline is not atomic. |
+| `retry_backoff_seconds` | float | `2.0` | Pause between attempts. |
+| `max_replays` | int | `3` | A batch in flight when the process died is replayed on the next start; after this many replays without finishing it is marked `failed` (`error_code: replays_exhausted`). |
+| `row_retention_hours` | float | `168.0` | Rows of any status are deleted this long after creation (seven days), including rows never delivered; the purge logs a warning for those. Delivered rows drop their request body at once, `failed` rows keep it within `max_failed_payload_bytes`. |
+
+### `[memorize.input_log]`
+
+An append-only JSONL record of accepted `/add` requests, independent of
+extraction (issue #537). A session deletion removes that session's lines,
+and a purge removes the covered scopes' `.input_log/` directories.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | One line per accepted `/add` goes to `<root>/<app>/<project>/.input_log/YYYY-MM-DD.jsonl`. `/flush` is not logged. Off stops new lines; existing lines are still deleted by session deletion/purge. |
+| `retention_days` | int | `30` | Daily files older than this are removed when the scope next writes. |
+| `max_inline_bytes` | int | `1048576` | A line larger than this keeps text verbatim but replaces each `base64` attachment with its byte length and SHA-256. |
+
+A failed log write is reported at error level and **never fails `/add`**.
+
+### `[agent_memory]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `case_gate_enabled` | bool | `false` | Put everalgo's correctness gate in front of agent-case extraction: the extraction LLM judges whether the work in a conversation was completed correctly (one extra call per conversation up to 50k tokens; longer ones are admitted without a call), and only admitted conversations become cases. An admitted case drives skill extraction whatever its quality score. Off: cases are admitted by the complexity and value filters. Requires restart. |
 
 ### `[clustering]`
 
@@ -171,6 +557,46 @@ use the request ID. Do not set one global session header for the service.
 |---|---|---|---|
 | `threshold` | float | `0.65` | Cosine similarity threshold for clustering (0–1). |
 | `time_window_days` | float | `7.0` | Max age gap between cluster members. |
+
+### `[cascade]`
+
+The cascade projects the markdown truth into the search index (see
+[cascade_runbook.md](cascade_runbook.md)). Requires restart.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | Run the cascade (watcher + scanner + worker) in the server. Off: md edits never become searchable — only for runs that never search, or that drive `everos cascade sync` themselves. |
+| `watcher_enabled` | bool | `true` | Run the filesystem watcher. Off: the scanner alone picks up md edits, one `scan_interval_seconds` later. For a host whose inotify watch limit is exhausted (the server would otherwise die at startup with `Errno 28`); unlike `enabled = false`, md still reaches the index. |
+| `optimize_heartbeat_seconds` | float | `60.0` | Idle sweep offering every kind to the optimizer, so an unindexed tail left by a crash is merged without new writes. |
+| `optimize_prune_interval_seconds` | float | `300.0` | How often superseded dataset versions are reclaimed. |
+| `optimize_prune_retention_seconds` | float | `60.0` | Versions replaced longer ago than this become eligible for deletion. |
+| `optimize_rebuild_interval_seconds` | float | `43200.0` | Full index rebuild per kind (12 h), collapsing the index fragments every optimize grows. |
+| `scan_interval_seconds` | float | `30.0` | How often the scanner walks the memory root for changes the watcher missed; on a mount without filesystem events this is the edit-to-searchable latency. |
+| `delete_fence_warn_entries` | int | `100000` | A memory deletion keeps the index rows it removed from being written back by cascade runs that started before it, until those runs end; holding more entries than this logs `memory_delete_fence_large` (some run is not ending). Gauges: `everos_memory_delete_fence_entries`, `everos_memory_delete_fence_runs`. |
+
+### `[ome]`
+
+Engine-wide tunables of the Offline Memory Engine. Distinct from
+[`ome.toml`](#ometoml--strategy-configuration), which overrides individual
+strategies and is hot-reloaded; these require a restart.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `max_concurrent_runs` | int | `20` | Cap on concurrent strategy runs. Each slot mostly waits on a remote extraction call, so a bulk ingest can afford far more. |
+| `run_timeout_seconds` | float | `1800.0` | Wall-clock ceiling on one strategy attempt — a deadlock backstop, not a latency target; too low kills slow-but-healthy extractions. `0` disables it. |
+
+### `[purge]`
+
+Online clearing ([`POST /api/v2/memory/purge`](api.md#post-apiv2memorypurge)).
+A purge blocks nothing; it waits for the work that was in flight when it
+was confirmed before it deletes a second time, and these bound how long a
+job can take.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `run_budget_seconds` | float | `7200.0` | Total running time of one purge across retries, its wait for in-flight work included; past it the job ends `failed`. Time the server is stopped or the machine sleeps is not counted. |
+| `nonce_ttl_seconds` | float | `300.0` | How long the nonce from `POST /memory/purge` can be confirmed. |
+| `count_timeout_seconds` | float | `30.0` | Per-store limit on counting the summary; a slower store reads `null` and the summary says `complete: false`. |
 
 ### `[knowledge]`
 
@@ -188,6 +614,12 @@ use the request ID. Do not set one global session header for the service.
 | `lambda` | float | `0.1` | Interpolation weight. |
 | `top_k_cap` | int | `100` | Hard cap on returned results. |
 
+### `[logging]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `level` | str | `"INFO"` | Console log level (`DEBUG` / `INFO` / `WARNING` / `ERROR`). `everos server start --log-level` and `EVEROS_LOG_LEVEL` override it for the server; interactive commands (`cascade`, `init`, `config`, `demo`) log `WARNING`, or `INFO` with `--verbose`, whatever it says. Requires restart. |
+
 ## Troubleshooting
 
 Use `everos config show` to inspect the effective configuration:
@@ -202,6 +634,17 @@ This prints:
 - Which config files were found
 - All settings sections with their effective values
 - API keys are masked in output
+
+### First start downloads the token-counting encoding
+
+The algorithm library counts tokens with tiktoken's `o200k_base` encoding.
+tiktoken downloads it (about 1.7 MB) the first time a machine uses it and
+caches it in `TIKTOKEN_CACHE_DIR` (default: a `data-gym-cache` folder under
+the temp directory). `everos server start` loads the encoding before it
+opens any storage, so a host that cannot download it stops at startup with
+`TokenizerAssetError` instead of failing the first agent `/add`. For an
+offline host, copy the cache folder from a machine that has it and point
+`TIKTOKEN_CACHE_DIR` at the copy.
 
 ## Advanced: Container Deployment
 
@@ -234,5 +677,23 @@ Examples:
 | TOML | Environment Variable |
 |---|---|
 | `[llm] api_key = "sk-..."` | `EVEROS_LLM__API_KEY=sk-...` |
+| `[llm.boundary] model = "openai/gpt-4.1-nano"` | `EVEROS_LLM__BOUNDARY__MODEL=openai/gpt-4.1-nano` |
 | `[sqlite] busy_timeout_ms = 10000` | `EVEROS_SQLITE__BUSY_TIMEOUT_MS=10000` |
 | `[memory] timezone = "Asia/Tokyo"` | `EVEROS_MEMORY__TIMEZONE=Asia/Tokyo` |
+
+
+### Multi-round search configuration reads
+
+Multi-round search uses an explicit configuration source. Base `[decider]`
+settings retain the application settings cache; changing ordinary settings
+requires the existing cache invalidation/reload path. Legacy `EVEROS_LLMMR_*`
+overrides still take precedence and are read on each configuration-source call.
+Blank overrides are ignored; malformed numeric overrides log a warning and
+retain the configured value. `EVEROS_LLMMR_TRACE_DUMP` is also read dynamically.
+
+The source is consulted at the existing loop, candidate-rendering, decider and
+final-selection boundaries. It is not a startup snapshot or a uniform
+per-request snapshot. Application assembly passes the readers explicitly;
+standalone search and decider calls retain their existing environment-backed
+behavior when the optional reader arguments are omitted. This internal change
+does not change configuration defaults or retry behavior.

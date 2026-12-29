@@ -1,9 +1,13 @@
 # Cascade Runbook
 
-The cascade daemon keeps LanceDB in sync with the markdown files under
-the memory root. Service / entry points only ever write markdown; the
-daemon is the **sole** writer of the LanceDB index. This runbook covers
-the recurring operational questions.
+The cascade daemon keeps the configured derived index in sync with the
+markdown files under the memory root. Service / entry points only ever write
+markdown; the daemon is the **sole** writer of the derived index. This runbook
+covers the recurring operational questions.
+
+Sections that mention LanceDB-specific schemas, index cache, file descriptors,
+or `lance error` messages apply to the default LanceDB backend. Milvus uses the
+same cascade queue with backend-specific collection management.
 
 ## What runs where
 
@@ -13,7 +17,7 @@ providers in order:
 1. **Metrics** — Prometheus collector.
 2. **LLM** — LLM client initialisation.
 3. **SQLite** — system DB + schema (`SQLModel.metadata.create_all`).
-4. **LanceDB** — async connection + schema verification + FTS indexes.
+4. **Derived index** — async connection + schema verification + search indexes.
 5. **Cascade** — watcher + scanner + worker, all in-process tasks.
 6. **OME** — offline memory engine.
 
@@ -23,7 +27,7 @@ The cascade subsystem itself is three independent loops:
 |---|---|---|
 | Watcher | `watchdog` filesystem events (sync thread) | `md_change_state.upsert` per registered kind |
 | Scanner | Periodic walk (`scan_interval_seconds`, default 30 s) | Same — catches changes the watcher missed |
-| Worker | `claim_pending_batch` polling (default 1 s when idle) | Handler dispatch → LanceDB upsert / delete |
+| Worker | `claim_pending_batch` polling (default 1 s when idle) | Handler dispatch → index upsert / delete |
 
 Every loop talks to the same `md_change_state` sqlite table. The
 worker's claim mode (`pending → processing → done/failed`) keeps
@@ -48,6 +52,11 @@ lsn:
 - `failed (retryable=FALSE)` is always user-actionable. Cascade will
   never auto-clear these — they represent malformed md the user must
   edit.
+- `status --duplicates` additionally scans every business table and
+  reports duplicate `(app_id, project_id, id)` rows. LanceDB has no
+  unique constraint, so a write path that bypasses the merge helper can
+  leave two rows for one logical key; searches then silently see only
+  one of them. The scan is O(N) per table, which is why it is opt-in.
 
 ### Machine-readable: the `cascade` block on `GET /health`
 
@@ -105,25 +114,54 @@ naturally.
 
 ## One-shot replay: `everos cascade sync [PATH]`
 
-Use this when the watcher missed an event (WSL mount, network share,
-external editor with no inotify) or when you want a deterministic
-flush before, say, a smoke test:
+Use this when no server is running and you want the index caught up
+with the markdown — after batch edits, before a smoke test, or on a
+mount where the watcher misses events (WSL mount, network share,
+external editor with no inotify) while the daemon is down:
 
 ```bash
 everos cascade sync                           # drain everything pending
 everos cascade sync users/u1/episodes/X.md    # re-enqueue + drain
+everos cascade sync --force-all               # re-enqueue EVERY indexed md, then drain
 ```
+
+`--force-all` re-queues every markdown file the ledger knows about (done,
+failed and pending alike) and lets the handlers reconcile each one against
+the index. A healthy root is a no-op for the embedder — unchanged entries
+are skipped by digest — so it is the recovery for an index that lost rows
+without a full rebuild: a multi-project root upgraded from a release before
+1.4.2 gets back the rows one project overwrote in another. Its summary
+line lists how many files were in each ledger state before the drain.
+
+That pass also runs by itself, once per root: the first full pass after
+upgrading from a release before 1.4.2 (a server start, or an unscoped
+`everos cascade sync`) force-enqueues every ledger row and writes
+`.index/.index_reconcile_version`, so no upgrade step is needed and later
+starts are ordinary. Delete the marker to make the next start repeat it,
+or run `--force-all` for an explicit pass. Two roots need the explicit
+pass: a server started with `[cascade] enabled = false` never runs it
+(stop the server, run `--force-all` once), and a multi-project root where
+reflection ran before 1.4.2 needs `cascade rebuild` once -- the pass does
+not clear the `deprecated_by` stamps one project's reflection left on
+another project's rows, so those rows stay hidden from search until the
+index is rebuilt from markdown.
 
 The CLI builds the same `CascadeOrchestrator` as the daemon but only
 calls `sync_once` / `drain_once` — no watcher / scanner background task.
-Its drain still runs the same compaction + version-cleanup (`prune`) as
-the daemon, but `prune` uses `delete_unverified=False`, so it never
-deletes a file another process may be mid-commit on. Safe to run in
-parallel with a live `everos server`.
+It holds the OME lock for the whole run and **refuses to start (exit code
+3) while a server holds it**: two processes writing the same LanceDB
+tables cannot see each other's snapshot and both insert the row (4–5 %
+duplicate rows after a 10-hour soak with two concurrent `sync` processes
+next to a server). The same rule applies to `cascade fix --apply` and
+`cascade rebuild`; `cascade status` and `cascade fix` (listing) are
+read-only and work alongside a server. A running server projects every
+markdown change itself, so nothing is lost by waiting for it — unless it
+was started with `[cascade] enabled = false` or has been quiesced, in
+which case stop it before syncing.
 
 ## Rebuild the index: `everos cascade rebuild`
 
-The safe recovery from a drifted or corrupt LanceDB index. It rebuilds
+The safe recovery from a drifted or corrupt derived index. It rebuilds
 the whole index from markdown (the source of truth) in one shot:
 
 ```bash
@@ -131,16 +169,17 @@ everos cascade rebuild          # prompts for confirmation
 everos cascade rebuild --yes    # non-interactive
 ```
 
-> **Stop the `everos server` first.** Unlike `cascade sync`, rebuild
-> **drops and recreates** the LanceDB tables. A running daemon holds
-> cached table handles that would keep pointing at (and writing to) the
-> dropped dataset, corrupting the rebuild. This is the one cascade
-> command that is **not** safe to run alongside a live server.
+> **Stop the `everos server` first.** Like every index-writing cascade
+> command, rebuild refuses to run while a server holds the memory root
+> (exit code 3) — and it has the strongest reason: it **drops and
+> recreates** the active backend's tables or collections. A running daemon
+> holds cached table handles that would keep pointing at (and writing to)
+> the dropped dataset, corrupting the rebuild.
 
 What it does, in order:
 
-1. **Drops** every business LanceDB table (`drop_business_tables`) and
-   evicts them from the connection cache.
+1. **Drops** every business table or collection (`drop_business_tables`) and
+   evicts it from the process cache.
 2. **Recreates** them empty from the current schema + FTS indexes
    (`ensure_business_indexes`).
 3. **Clears** the cascade queue (`md_change_state.reset_all`) so every
@@ -160,11 +199,60 @@ Why not a bare `rm`:
 | `rm -rf .index` | ✅ | ❌ deletes un-extracted messages |
 | `everos cascade rebuild` | ✅ | ✅ |
 
+For a remote Milvus backend, rebuild acts only on collections whose names use
+the configured `collection_prefix`. Use a unique prefix or dedicated database
+before running it on a shared Milvus Server or Zilliz Cloud deployment.
+
+Upgrading a Milvus root to 1.4.2 needs one rebuild: the collections gain the
+`__pk` primary-key column, so the first start refuses with
+`schema drift: missing=['__pk'] …` and names this command. Run it once with
+the server stopped (`--root` is an option of the `cascade` group:
+`everos cascade --root <root> rebuild --yes`).
+
+## The embedding model an index was built with
+
+Every index records which embedding model produced its vectors, and startup
+refuses to open one built by a different model. Distances between vectors
+from two models are meaningless, and the failure is otherwise silent -- the
+store stays healthy by every other measure and searches simply stop finding
+things.
+
+Where the record lives is the backend's business, because it has to travel
+with the data it describes:
+
+| Backend | Where |
+|---|---|
+| LanceDB | Arrow field metadata on the `episode` table's `vector` column, key `everos.embedding_model` |
+| Milvus | A property of the `episode` collection, same key |
+
+So `rm -rf .index/lancedb` takes the record with it (the index comes back
+unattested and is re-attested on the next start), and several machines
+pointing at one Milvus cluster cannot disagree about which model built it.
+
+**Re-attesting is `everos cascade rebuild` and nothing else.** It drops the
+tables, re-embeds every entry from markdown, and records the model that just
+produced them. There is deliberately no "just change the record" switch: the
+record is a claim about the stored vectors, and changing it without changing
+them is how a store ends up silently mixing two models' output.
+
+An index with **no** record -- one built before this field existed -- is
+attested with the current configuration on the next start, in place: no
+rebuild, no data rewritten, row counts and column types untouched. The log
+line says so, and names `cascade rebuild` in case the index really was built
+by a different model (there is no way to tell after the fact, so the current
+configuration is taken at its word from that point on).
+
+Deployments with no embedding configured are untouched: nothing is probed,
+compared, or recorded. Note that the marker discussed under
+[One-shot replay](#one-shot-replay-everos-cascade-sync-path) --
+`.index/.index_reconcile_version` -- is a different thing entirely, and
+deleting it does not clear this record.
+
 ## Recovery paths
 
 ### LanceDB schema drift on startup
 
-`LanceDBLifespanProvider.startup` calls `verify_business_schemas`. If
+The server startup (`Application.start`) calls `verify_business_schemas`. If
 an on-disk table has columns the current Pydantic schema does not
 declare (or vice versa), the boot fails with:
 
@@ -219,10 +307,16 @@ error and silently see nothing.
 
 Workarounds:
 
-- Rely on the scanner — at default 30 s interval, throughput is
+- Rely on the scanner — at the default 30 s interval, throughput is
   bounded but eventually-consistent.
-- Drop the scan interval to ~5 s if the memory root is small.
-- Run `everos cascade sync` explicitly after batch edits.
+- Shorten the interval if the memory root is small:
+  `scan_interval_seconds = 5.0` under `[cascade]` in `everos.toml`, or
+  `EVEROS_CASCADE__SCAN_INTERVAL_SECONDS=5`. Every sweep stats every md
+  file, so over a slow mount a short interval is a steady I/O cost.
+- With no server running, run `everos cascade sync` explicitly after batch
+  edits. A running server picks them up itself, and `sync` refuses to run
+  next to it (exit code 3): two processes writing the same index insert
+  rows twice.
 
 ### Daemon process crash mid-batch
 
@@ -230,7 +324,7 @@ Workarounds:
 process dies before `mark_done` / `mark_failed`, those rows stay in
 `processing` until the next boot. **The orchestrator auto-recovers**
 on startup: `CascadeOrchestrator.start` calls
-`md_change_state_repo.recover_orphan_processing()` before launching
+its ledger's `recover_orphan_processing()` before launching
 the watcher / scanner / worker, which resets every `processing` row
 back to `pending`. Single-process cascade means no race — at boot
 time no other worker could legitimately own a `processing` row.
@@ -279,12 +373,12 @@ place.
 
 ### Cascade scheduler knobs
 
-All defaults live in `everos.memory.cascade.orchestrator.CascadeConfig`
-and `everos.memory.cascade.worker.CascadeWorker`:
+All defaults live in `everos.infra.cascade.orchestrator.CascadeConfig`
+and `everos.infra.cascade._worker.CascadeWorker`:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `scan_interval_seconds` | 30 | Scanner sweep cadence |
+| `scan_interval_seconds` | 30 | Scanner sweep cadence — also settable under `[cascade]` |
 | `worker_batch_size` | 50 | Rows claimed per worker cycle |
 | `worker_max_retry` | 3 | Inline retries before `mark_failed(retryable=TRUE)` |
 | `worker_poll_interval_seconds` | 1 | Idle wait between empty drain attempts |
@@ -311,9 +405,19 @@ on the real `Episode` schema):
 | `2 MB` | ~45 | ~5 ms | macOS default 256 (5× headroom) |
 | `4 MB` | ~52 | ~3 ms | macOS default 256 |
 | `8 MB` | ~140 | ~2.4 ms | macOS default 256 (1.8× headroom) |
-| **`16 MB`** (default) | **~290** | **~2.3 ms** | **Linux default 1024 (3.5× headroom); macOS needs `ulimit -n 1024`** |
+| **`16 MB`** (default, soft limit < 8192) | **~290** | **~2.3 ms** | **Linux default 1024 (3.5× headroom); macOS needs `ulimit -n 1024`** |
 | `32 MB` | ~630 | ~1.4 ms | Linux default 1024 (1.6× headroom) |
+| **`64 MB`** (default, soft limit ≥ 8192) | ~1,200 extrapolated | — | 8192 (≥ 6× headroom); 32768 after `everos server start` |
 | `unbounded` | grows forever | ~1.3 ms | NEVER use in a daemon |
+
+Unset, the cap is chosen when the connection opens from the process's
+open-file soft limit: 64 MB at 8192 or above, else 16 MB (the session
+logs `lancedb_session_caches`). 64 MB holds a 161k-row IVF_RQ vector
+index (24 MB) and its BM25 readers, so hybrid search stops re-reading them
+(three lanes 30.5 → 20.3 ms; 128 MB was no faster). Its row above is a
+linear extrapolation of this table; a separate churn of 200 write +
+optimize + retrain rounds on two 161k-row tables peaked at 75 descriptors
+at 64 MB, 65 at 16 MB, and climbed to 696 unbounded (2026-11).
 
 EverOS's measured steady-state working set after a `rebuild_indexes`
 cycle is roughly **50-100 readers / 3-6 MB resident** (5 tables × ~7
@@ -364,6 +468,7 @@ is a deployment-side change with no schema work.
   in the entry inline. Tracked separately.
 - **Reference-file change detection (agent_skill)**: edits to
   `references/*.md` siblings won't trigger a re-index — only changes
-  to `SKILL.md` itself fire the watcher. Workaround: run
-  `everos cascade sync agents/<a>/skills/skill_<n>/SKILL.md` after
-  editing references.
+  to `SKILL.md` itself fire the watcher. Workaround: touch or re-save
+  `SKILL.md` so the watcher fires; with the server stopped,
+  `everos cascade sync agents/<a>/skills/skill_<n>/SKILL.md` re-enqueues
+  it directly.

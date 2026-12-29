@@ -88,7 +88,7 @@ async def test_knowledge_full_http_lifecycle(
     assert resp.status_code == 200
     cats = resp.json()["data"]["categories"]
     assert len(cats) >= 10, f"Expected >=10 default categories, got {len(cats)}"
-    cat_ids = {c["id"] for c in cats}
+    cat_ids = {c["category_id"] for c in cats}
     assert "Sports" in cat_ids
     assert "Others" in cat_ids
 

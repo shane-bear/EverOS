@@ -24,8 +24,9 @@ already know what you want to do and need to know exactly how.
 | [knowledge.md](knowledge.md) | Knowledge base module — upload, search, taxonomy, storage layout |
 | [reflection.md](reflection.md) | Reflection — offline memory consolidation: enable, schedule, storage, triggering |
 | [cli.md](cli.md) | `everos` CLI subcommands + env var conventions |
+| [mcp.md](mcp.md) | Connect MCP clients (Claude Code, Codex, Cursor, Claude Desktop) through the official `everos-mcp` server |
 | [storage_layout.md](storage_layout.md) | Memory-root tree + frontmatter chassis + EntryId encoding |
-| [prompt_slots.md](prompt_slots.md) | PromptSlot loader — bundled default prompts (Layer 1 live; app/runtime overlays planned) |
+| [custom_instructions.md](custom_instructions.md) | Custom instructions appended to everalgo operators' rules (replaces prompt slots) |
 | [configuration.md](configuration.md) | TOML / env-var configuration reference |
 | [multimodal.md](multimodal.md) | Multimodal content items — image / PDF / audio / doc parsing |
 
@@ -40,6 +41,7 @@ why the system is shaped the way it is.
 | [how-memory-works.md](how-memory-works.md) | Storage stack + on-disk paths + write→index→read pipeline + consistency |
 | [architecture.md](architecture.md) | DDD layered architecture + dependency rules |
 | [datetime.md](datetime.md) | Two-zone discipline — UTC at storage, display tz at boundaries |
+| [device-assistant.md](device-assistant.md) | One agent, many people: identity mapping, request surface and cost for a hardware device |
 
 ## How-to
 
@@ -49,8 +51,12 @@ specific thing (drain a queue, recover from a stuck row, etc.).
 | Doc | Purpose |
 |---|---|
 | [cascade_runbook.md](cascade_runbook.md) | Cascade subsystem ops — drain queue, recover stuck rows |
+| [windows.md](windows.md) | Install and run EverOS on Windows — natively or via WSL2 |
+| [windows.zh.md](windows.zh.md) | Chinese mirror of the Windows / WSL2 guide |
 | [github-sync.md](github-sync.md) | Guardrails for refreshing GitHub from internal exports without overwriting GitHub-only workflow files |
-| [benchmarks/README.md](../benchmarks/README.md) | LoCoMo benchmark — run and evaluate |
+| [memtrace-graphs.md](memtrace-graphs.md) | Export MemTrace execution graphs with the default black/white, per-query, top-2 layout |
+| [benchmarks/README.md](../benchmarks/README.md) | Benchmarks (LoCoMo, LongMemEval, EverMemBench, SubtleMemory) — get the data, configure, smoke-test, reproduce |
+| [benchmarks/locomo.md](../benchmarks/locomo.md) | LoCoMo results in detail — accuracy and search time across models and retrieval methods, batch or step boundary detection, write latency |
 
 ## Engineering / Internal
 

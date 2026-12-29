@@ -35,6 +35,19 @@ class SearchMethod(StrEnum):
     VECTOR = "vector"
     HYBRID = "hybrid"
     AGENTIC = "agentic"
+    LLM_MULTIROUND = "llm_multiround"
+    """LLM-guided iterative multi-round episode retrieval (per-sub-query RRF blocks).
+
+    Each round fuses every current sub-query's BM25+vector recall with RRF
+    INDEPENDENTLY (round 0 = one original-question block), shows an injected
+    decider the labelled blocks plus the core accumulated so far, and lets it
+    pin core and issue gap-covering sub-queries. The final injection is
+    core-first + each sub-query's top-1 guarantee + max-RRF-score fill; there is
+    no cross-encoder anywhere. Unlike AGENTIC's fixed round1+round2 this is
+    genuinely iterative, and the decider is pluggable -- a prompted LLM by
+    default, a trained policy in Phase 2, which makes this loop the RL
+    environment. Needs an LLM + embedding provider. User memory only.
+    """
 
 
 class FilterNode(BaseModel):
@@ -80,13 +93,20 @@ class SearchRequest(BaseModel):
     method: SearchMethod = SearchMethod.HYBRID
     top_k: int = -1
     radius: float | None = Field(default=None, ge=0.0, le=1.0)
+    """Cosine floor on dense recall, applied before any fusion or rerank.
+
+    Every method's vector route honours it (VECTOR, HYBRID, AGENTIC);
+    KEYWORD has no cosine and ignores it. ``None`` with ``top_k=-1`` falls
+    back to the server default, see ``_effective_radius``.
+    """
     min_score: float | None = Field(default=None, ge=0.0, le=1.0)
     """Post-fusion relevance floor for the episode HYBRID path.
 
-    Applied after heap-expand against the LR-calibrated score in ``[0, 1]``:
-    items scoring below this value are dropped. Independent of ``radius``
-    (which gates raw cosine at recall time); ``None`` disables the floor.
-    Only the episode hybrid path consumes it — other methods ignore it.
+    Applied after hierarchy scoring against the LR-calibrated episode score
+    in ``[0, 1]``: episodes scoring below this value are dropped. Independent
+    of ``radius`` (which gates raw cosine at recall time); ``None`` disables
+    the floor. Only the episode hybrid path consumes it — other methods
+    ignore it.
     """
     include_profile: bool = False
     enable_llm_rerank: bool = Field(
@@ -94,7 +114,7 @@ class SearchRequest(BaseModel):
         description=(
             "Opt-in LLM rerank pass for HYBRID. Applies to agent_case "
             "and agent_skill fusion only; the episode hybrid path "
-            "has built-in fact eviction and ignores this flag. "
+            "ranks with its own LR-calibrated scoring and ignores this flag. "
             "Ignored by keyword / vector / agentic."
         ),
     )
@@ -192,6 +212,10 @@ class SearchAgentCaseItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    entry_id: str
+    """The case's id inside its owner's markdown (``ac_<YYYYMMDD>_<NNNN>``);
+    what a skill's ``source_case_ids`` refers to. ``id`` is the index row key,
+    ``<agent_id>_<entry_id>``."""
     agent_id: str
     app_id: str = "default"
     project_id: str = "default"
