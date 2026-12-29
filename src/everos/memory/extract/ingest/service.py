@@ -90,13 +90,15 @@ async def process(
         non_text_total += non_text
 
         ts = from_timestamp(int(m["timestamp"]))
+        name, explicit = sender_name_of(m, names)
 
         canonical.append(
             CanonicalMessage(
                 message_id=message_id,
                 session_id=session_id,
                 sender_id=m["sender_id"],
-                sender_name=sender_name_of(m, names),
+                sender_name=name,
+                sender_name_explicit=explicit,
                 role=m["role"],
                 timestamp=ts,
                 content_items=content_items,

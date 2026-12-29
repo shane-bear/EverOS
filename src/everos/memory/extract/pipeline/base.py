@@ -30,11 +30,13 @@ class PreparedCell:
         cell: The memcell.
         memcell_id: Its id in the memcell store.
         sender_ids: Every sender in the cell (episodes record them).
+        inferred_name_ids: IDs of lines whose label was filled in at ingest.
     """
 
     cell: MemCell
     memcell_id: str
     sender_ids: Sequence[str] = ()
+    inferred_name_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

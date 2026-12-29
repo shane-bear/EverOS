@@ -315,7 +315,9 @@ enabled, a MemCell with no user and at least two assistant speakers also
 produces an episode under each speaking assistant's `sender_id`. Query these
 copies with the same `user_id` field. If assistants share one ID, give each
 a distinct, stable `sender_name` on every turn; only one copy is stored.
-Tool calls and results do not establish episode ownership.
+Tool calls, results and inherited display names cannot establish another
+speaker. If two IDs have the same label, the agent-only episode prompt
+distinguishes them by ID without changing the stored messages.
 
 **`sender_name`** — Optional human-readable display name. Lets the LLM
 use a real name during extraction without changing the indexing key.
@@ -638,7 +640,9 @@ resend messages the first call already processed. A message's identity is
 its session, its `timestamp` and what was said by whom (`sender_id`, `role`,
 `content`, `tool_call_id`, `tool_calls`); `sender_name` and its place in the
 request are not part of it (a message repeated verbatim within one request
-counts as many times as it appears).
+counts as many times as it appears). This also applies to inter-agent
+episodes: for a shared ID, use distinct timestamps or distinct content
+for different turns across requests. A name change alone is a retry.
 A resent message that is still buffered, or already part of a memory cell
 of the session whose memories were written or are still being written, is
 dropped, so a retry (whole, split or regrouped) never writes it twice and

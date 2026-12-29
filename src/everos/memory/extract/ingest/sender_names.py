@@ -54,9 +54,12 @@ async def resolve_sender_names(
     return {**fallback, **known, **named}
 
 
-def sender_name_of(message: Mapping[str, Any], names: Mapping[str, str]) -> str | None:
-    """The message's own name, else the one its sender goes by (if any)."""
-    return _own_name(message) or names.get(message["sender_id"])
+def sender_name_of(
+    message: Mapping[str, Any], names: Mapping[str, str]
+) -> tuple[str | None, bool]:
+    """The resolved display label and whether this turn supplied it."""
+    own = _own_name(message)
+    return own or names.get(message["sender_id"]), own is not None
 
 
 def _own_name(message: Mapping[str, Any]) -> str | None:

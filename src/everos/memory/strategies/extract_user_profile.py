@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
+from itertools import islice
 from typing import Literal
 
 from everalgo.types import ChatMessage
@@ -145,13 +146,18 @@ async def _waiting_episodes(
         return []
     after_ts = existing.timestamp if existing is not None else 0
     rows = await deps.indexes.episode.list_after(scope, after_ts, parent_type="memcell")
-    candidates = [
+    candidates = (
         row.ref.entry_id
         for row in rows
         if row.ref.entry_id != event.episode_entry_id
         and not deps.profile_batcher.is_marked(scope, row.ref.entry_id)
-    ][:room]
-    return await _read_episodes(scope, candidates, deps)
+    )
+    # An agent-only or deleted source must not take a user's slot. Bound
+    # concurrent source reads by the number of slots still open.
+    waiting: list[tuple[str, Episode]] = []
+    while batch := list(islice(candidates, room - len(waiting))):
+        waiting.extend(await _read_episodes(scope, batch, deps))
+    return waiting
 
 
 async def _read_episodes(

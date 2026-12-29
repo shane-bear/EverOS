@@ -485,6 +485,7 @@ def _message_to_row(m: CanonicalMessage, session: SessionKey) -> UnprocessedBuff
         track=_SESSION_TRACK,
         sender_id=m.sender_id,
         sender_name=m.sender_name,
+        sender_name_explicit=m.sender_name_explicit,
         role=m.role,
         timestamp=m.timestamp,
         content_items_json=json.dumps(m.content_items),
@@ -511,6 +512,7 @@ def _row_to_message(row: UnprocessedBuffer) -> CanonicalMessage:
         session_id=row.session_id,
         sender_id=row.sender_id,
         sender_name=row.sender_name,
+        sender_name_explicit=bool(row.sender_name_explicit),
         role=row.role,  # type: ignore[arg-type]  # stored from the same Literal
         timestamp=row.timestamp,
         content_items=content_items,

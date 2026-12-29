@@ -24,6 +24,7 @@ publishes each cell's events as soon as the cell is done.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, tzinfo
 from typing import TYPE_CHECKING
 
@@ -39,7 +40,7 @@ from everos.memory.episode_summary import placeholder_summary
 from everos.memory.events import EpisodeCopy, EpisodeExtracted
 from everos.memory.extract.language import decide_output_language
 from everos.memory.extract.llm_retry import retry_llm_output
-from everos.memory.extract.participants import inter_agent_senders
+from everos.memory.extract.participants import agent_view, inter_agent_senders
 from everos.memory.extract.pipeline.base import CellOutcome, PreparedCell
 from everos.memory.extract.trace import record_construction
 from everos.memory.models import Episode, IngestResult
@@ -99,7 +100,11 @@ class UserMemoryPipeline:
         owners = _unique_user_senders(cell)
         inter_agent = not owners and self._inter_agent_episodes
         if inter_agent:
-            owners = inter_agent_senders(cell.items)
+            speakers = inter_agent_senders(cell.items, prepared.inferred_name_ids)
+            owners = list(speakers)
+            if speakers:
+                cell = agent_view(cell, speakers, prepared.inferred_name_ids)
+                prepared = replace(prepared, cell=cell)
         if owners:
             record_construction(
                 "extraction_attempt",

@@ -141,6 +141,60 @@ async def test_agent_dialogue_requires_opt_in_and_two_speakers(
     assert llm.call_count == 0
 
 
+@pytest.mark.parametrize(
+    ("turns", "speakers"),
+    [
+        (
+            [("a", "bot", "run"), ("b", "bot", "done")],
+            ["bot [a]", "bot [b]"],
+        ),
+        (
+            [("a", "b", "run"), ("b", None, "done")],
+            ["b [a]", "b"],
+        ),
+        (
+            [("a", "bot", "run"), ("b", "bot", "done"), ("c", "bot [a]", "ok")],
+            ["bot [a]", "bot [b]", "bot [a] [c]"],
+        ),
+        (
+            [
+                ("studio", "bot", "run"),
+                ("studio", "bot [studio]", "done"),
+                ("bot", None, " "),
+            ],
+            ["bot", "bot [studio]"],
+        ),
+    ],
+)
+async def test_eligibility_precedes_prompt_label_disambiguation(
+    turns: list[tuple[str, str | None, str]], speakers: list[str]
+) -> None:
+    llm = user_track_llm()
+    cell = MemCell(
+        items=[
+            _message("assistant", sender).model_copy(
+                update={"id": str(i), "sender_name": name, "content": text}
+            )
+            for i, (sender, name, text) in enumerate(turns)
+        ],
+        timestamp=1_700_000_000_000,
+    )
+    before = cell.model_dump()
+    outcome = await _pipeline(llm, inter_agent_episodes=True).run_cell(
+        _INGESTED, PreparedCell(cell=cell, memcell_id="mc_a")
+    )
+    (event,) = outcome.events
+    assert [c.owner_id for c in event.copies] == list(
+        dict.fromkeys(sender for sender, _, text in turns if text.strip())
+    )
+    (call,) = _calls_for(llm, "_EpisodeReply")
+    prompt = str(call.messages[-1].content)
+    assert [line.strip() for line in prompt.splitlines() if '"speaker":' in line] == [
+        f'"speaker": {speaker},' for speaker in speakers
+    ]
+    assert cell.model_dump() == before
+
+
 @pytest.mark.parametrize("with_user", [False, True])
 async def test_agent_dialogue_fans_out_once_unless_a_user_spoke(
     with_user: bool,

@@ -330,7 +330,8 @@ async def test_deferred_add_persists_without_llm_then_flushes(
 
 
 @pytest.mark.parametrize(
-    ("mode", "enabled"), [("chat", False), ("chat", True), ("agent", True)]
+    ("mode", "enabled"),
+    [("chat", False), ("chat", True), ("agent", False), ("agent", True)],
 )
 async def test_deferred_agent_dialogue_shared_owner(
     tmp_path: Path,
@@ -340,8 +341,7 @@ async def test_deferred_agent_dialogue_shared_owner(
     enabled: bool,
 ) -> None:
     """A transcript owner is not a speaker; two named agents share one copy."""
-    if enabled:
-        monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", str(enabled).lower())
     calls: list[str] = []
     fake = memorize_llm(calls=calls)
     await memorize_env(mode=mode, fake_llm=fake)
@@ -391,6 +391,105 @@ async def test_deferred_agent_dialogue_shared_owner(
     ]
     prompt = str(episode.messages[-1].content)
     assert "agent-a" in prompt and "agent-b" in prompt
+
+
+@pytest.mark.parametrize("mode", ["chat", "agent"])
+async def test_an_inherited_name_is_not_a_speaker(
+    tmp_path: Path,
+    memorize_env: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Both nonfinal detection and a later flush need real speaking turns."""
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    calls: list[str] = []
+    await memorize_env(mode=mode, fake_llm=memorize_llm(calls=calls))
+    ts = 1_700_000_000_000
+    named = _assistant("Checking.", ts, sender="studio") | {"sender_name": "agent-a"}
+    unnamed = _assistant("Pending.", ts + 1, sender="studio")
+    call = _assistant("Run.", ts + 2, sender="studio") | {
+        "tool_calls": [
+            {
+                "id": "t",
+                "type": "function",
+                "function": {"name": "check", "arguments": "{}"},
+            }
+        ]
+    }
+    result = _msg("tool", "OK", sender_id="studio", timestamp=ts + 3, tool_call_id="t")
+    result["sender_name"] = "checker"
+    await memorize({"session_id": "tools", "messages": [named, unnamed, call, result]})
+    assert not calls
+    # This line inherits the tool's cached label in a different session.
+    await memorize(
+        {"session_id": "cached", "messages": [unnamed]}, defer_extraction=True
+    )
+    await memorize(
+        {"session_id": "cached", "messages": [named | {"timestamp": ts + 4}]}
+    )
+    assert not calls
+
+    for sid in ("tools", "cached"):
+        await _under_test["memory"].flush(session_id=sid, request_id="flush")
+    rows = _memcell_rows(tmp_path)
+    assert len(rows) == 2
+    # Display-name fallback is still recorded; it just isn't speaker evidence.
+    for row in rows:
+        items = json.loads(row["payload_json"])["items"]
+        assert {m["sender_name"] for m in items if m["kind"] == "text"} == {
+            "agent-a",
+            "checker",
+        }
+    assert _episode_paths(tmp_path) == []
+    assert "_EpisodeReply" not in calls
+
+
+async def test_agent_keeps_its_only_explicit_name_across_deferred_adds(
+    memorize_env: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    fake = memorize_llm()
+    await memorize_env(mode="chat", fake_llm=fake)
+    sid = "partial-names"
+    ts = 1_700_000_000_000
+    turns = [
+        _assistant("Run tests.", ts, sender="agent-a") | {"sender_name": "planner"},
+        _assistant("Passed.", ts + 1, sender="agent-b") | {"sender_name": "reviewer"},
+        _assistant("Confirmed.", ts + 2, sender="agent-a"),
+    ]
+    for turn in turns:
+        await memorize({"session_id": sid, "messages": [turn]}, defer_extraction=True)
+    await _under_test["memory"].flush(session_id=sid, request_id="flush")
+
+    (call,) = [c for c in fake.calls if c.response_format.__name__ == "_EpisodeReply"]
+    prompt = str(call.messages[-1].content)
+    assert prompt.count('"speaker": planner,') == 2
+    assert prompt.count('"speaker": reviewer,') == 1
+    assert '"speaker": agent-a,' not in prompt
+
+
+async def test_shared_owner_split_adds_and_retries(
+    tmp_path: Path, memorize_env: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    calls: list[str] = []
+    await memorize_env(mode="chat", fake_llm=memorize_llm(calls=calls))
+    sid = "retry"
+    # Distinct event content at the same millisecond, like a shared transcript.
+    messages = [
+        _assistant(f"[event:{i}] OK", 1_700_000_000_000, sender="studio")
+        | {"sender_name": name}
+        for i, name in enumerate(("agent-a", "agent-b"))
+    ]
+    for batch in ([messages[0]], [messages[1]], messages):
+        await memorize({"session_id": sid, "messages": batch}, defer_extraction=True)
+    assert _buffer_count(tmp_path) == 2 and not calls
+    await _under_test["memory"].flush(session_id=sid, request_id="flush")
+    await memorize({"session_id": sid, "messages": messages}, is_final=True)
+
+    assert len(_memcell_rows(tmp_path)) == 1
+    assert calls.count("_EpisodeReply") == 1
+    assert len(_episode_paths(tmp_path)) == 1
 
 
 async def test_nonfinal_agent_cut_and_single_agent_tail(

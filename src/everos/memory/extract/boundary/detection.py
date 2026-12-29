@@ -86,6 +86,8 @@ class BoundaryOutcome(NamedTuple):
             messages wait in the buffer, ``skipped`` when there was nothing
             to do or no model to ask.
         message_count: Fresh rows this call contributed (after the mode filter).
+        inferred_name_ids: Message IDs with inherited display labels. The algo
+            chat type has no field for their provenance.
     """
 
     cells: list[MemCell]
@@ -95,6 +97,7 @@ class BoundaryOutcome(NamedTuple):
     status: Status
     message_count: int
     detection: dict[str, Any] | None = None
+    inferred_name_ids: frozenset[str] = frozenset()
 
 
 class BoundaryOperator(Protocol):
@@ -264,7 +267,16 @@ class BoundaryDetection:
                 "accumulated", message_count=len(fresh), detection=detection
             )
         return await self._commit_cells(
-            session, result, mode=mode, message_count=len(fresh), detection=detection
+            session,
+            result,
+            mode=mode,
+            message_count=len(fresh),
+            detection=detection,
+            inferred_name_ids=frozenset(
+                m.message_id
+                for m in merged
+                if m.sender_name and not m.sender_name_explicit
+            ),
         )
 
     async def _not_yet_cut(
@@ -456,6 +468,7 @@ class BoundaryDetection:
         *,
         mode: Mode,
         message_count: int,
+        inferred_name_ids: frozenset[str],
         detection: dict[str, Any] | None = None,
     ) -> BoundaryOutcome:
         """Record one memcell row per cell and keep only the tail buffered,
@@ -490,6 +503,7 @@ class BoundaryDetection:
             status="extracted",
             message_count=message_count,
             detection=detection,
+            inferred_name_ids=inferred_name_ids,
         )
 
     async def _keep_buffered(

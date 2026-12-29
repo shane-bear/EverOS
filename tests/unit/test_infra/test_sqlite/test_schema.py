@@ -13,13 +13,16 @@ from everalgo.types import ChatMessage, MemCell
 from sqlalchemy import text
 
 from everos.config import SqliteSettings
+from everos.core.utils.datetime import from_timestamp_ms
 from everos.infra.persistence import MemoryRoot
 from everos.infra.persistence.sqlite import (
     MemcellRepo,
     SqliteDatabase,
     SqliteMemcellStore,
+    SqliteRepos,
+    SqliteSessionBufferStore,
 )
-from everos.memory.models import MemcellRecord
+from everos.memory.models import CanonicalMessage, MemcellRecord
 from everos.memory.ports import SessionKey
 
 _CASE_COLUMNS = {"case_extracted_at", "case_skip_reason", "case_skip_detail_json"}
@@ -95,6 +98,37 @@ async def test_an_older_database_gains_the_case_columns(tmp_path: Path) -> None:
             )
         ).scalar()
     assert reason == "no_messages_after_strip"
+    await database.dispose()
+
+
+async def test_pre_upgrade_buffer_labels_are_not_explicit(tmp_path: Path) -> None:
+    database = SqliteDatabase(MemoryRoot(tmp_path), SqliteSettings())
+    await database.create_schema()
+    repos = SqliteRepos.over(database)
+    buffer = SqliteSessionBufferStore(repos.unprocessed_buffer, repos.session_cut)
+    message = CanonicalMessage(
+        message_id="m1",
+        session_id=_SESSION.session_id,
+        sender_id="studio",
+        sender_name="agent-a",
+        sender_name_explicit=True,
+        role="assistant",
+        timestamp=from_timestamp_ms(1_747_216_800_000),
+        text="Ready.",
+    )
+    await buffer.keep(_SESSION, [message], last_message_ts=message.timestamp)
+    assert await buffer.list(_SESSION) == [message]
+    # Recreate the prior schema with a pending row whose label origin is unknown.
+    async with database.engine.begin() as conn:
+        await conn.execute(
+            text("ALTER TABLE unprocessed_buffer DROP COLUMN sender_name_explicit")
+        )
+
+    await database.create_schema()
+    await database.create_schema()
+    assert await buffer.list(_SESSION) == [
+        message.model_copy(update={"sender_name_explicit": False})
+    ]
     await database.dispose()
 
 

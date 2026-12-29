@@ -1,7 +1,7 @@
 """Reflection end to end over markdown truth and the cascade-built index.
 
 Drives both Reflection steps the way the two strategies chain them --
-``ReflectionOrchestrator.run`` (merge, write the merged episode) then
+``reflect_episodes`` (enumerate owners, merge, write the merged episode) then
 ``ReflectionFinisher.finish`` (deprecate what the merge replaced) -- over
 real markdown stores, the real SQLite cluster / report tables and a real
 LanceDB index that only the cascade handlers write, with the reflector
@@ -24,7 +24,6 @@ import numpy as np
 import pytest
 from everalgo.clustering import Cluster as AlgoCluster
 from everalgo.testing import FakeLLMClient
-from everalgo.user_memory import EpisodeReflector
 
 from everos.infra.cascade._projections import AtomicFactHandler, EpisodeHandler
 from everos.infra.persistence import MemoryRoot
@@ -53,6 +52,7 @@ from everos.memory.models import (
 )
 from everos.memory.ports import (
     NO_SOURCE_CHECK,
+    CronTick,
     MemoryRef,
     Scope,
     SessionKey,
@@ -60,8 +60,9 @@ from everos.memory.ports import (
     eq,
     is_null,
 )
-from everos.memory.reflection import ReflectionFinisher, ReflectionOrchestrator
-from tests.fakes import user_track_script
+from everos.memory.reflection import ReflectionFinisher
+from everos.memory.strategies import reflect_episodes
+from tests.fakes import make_deps, make_indexes, make_stores, user_track_script
 from tests.fakes.storage import Storage, handler_deps
 
 OWNER = "u_test"
@@ -121,14 +122,16 @@ class _World:
         clusters = SqliteClusterStore(storage.sqlite.cluster)
         reports = SqliteReflectionReportStore(storage.sqlite.reflection_report)
         self.memcells = SqliteMemcellStore(storage.sqlite.memcell)
-        self.orchestrator = ReflectionOrchestrator(
-            cluster_store=clusters,
-            episode_store=self.episodes,
-            episode_index=EpisodeIndexAdapter(storage.repos.episode),
-            memcell_store=self.memcells,
-            report_store=reports,
-            profile_store=MarkdownProfileStore(root),
-            reflector=EpisodeReflector(llm=reflector_llm),
+        self.deps = make_deps(
+            llm=reflector_llm,
+            stores=make_stores(
+                cluster=clusters,
+                episode=self.episodes,
+                memcell=self.memcells,
+                reflection_report=reports,
+                profile=MarkdownProfileStore(root),
+            ),
+            indexes=make_indexes(episode=EpisodeIndexAdapter(storage.repos.episode)),
         )
         self.finisher = ReflectionFinisher(
             cluster_store=clusters,
@@ -202,9 +205,12 @@ class _World:
 
     async def reflect(self) -> tuple[list[EpisodeExtracted], list[ReflectionReport]]:
         """Both steps, then a cascade pass so the index sees the marks."""
-        merged = await self.orchestrator.run(scope=SCOPE)
+        tick = CronTick(strategy_name="reflect_episodes")
+        merged: list[EpisodeExtracted] = []
         reports = []
-        for event in merged:
+        for event in await reflect_episodes(tick, self.deps):
+            assert isinstance(event, EpisodeExtracted)
+            merged.append(event)
             assert event.reflection is not None
             (copy,) = event.copies
             report = await self.finisher.finish(
@@ -308,6 +314,31 @@ async def test_init_merge_deprecates_members_and_their_facts(
     assert merged[0].summary == json.loads(user_track_script("reflect"))["summary"]
     members = await world.storage.sqlite.cluster.get_members_with_type(CLUSTER)
     assert members == [(merged_id, "episode")]
+
+
+async def test_one_merge_when_the_owner_also_has_agent_cases(
+    world_factory: Callable[..., _World],
+) -> None:
+    # Give both runs a valid reply: a failed second call must not hide a duplicate.
+    world = world_factory(user_track_script("reflect"), user_track_script("reflect"))
+    refs = await world.seed(2)
+    await _cluster_of(world.storage, [r.entry_id for r in refs])
+    repo = world.storage.sqlite.cluster
+    cluster = await repo.get_with_members(CLUSTER)
+    assert cluster is not None
+    await repo.upsert_with_members(
+        cluster.model_copy(update={"id": "cl_case", "members": ["case_1"], "count": 1}),
+        owner_id=OWNER,
+        owner_type="agent",
+        kind="agent_case",
+        member_type="case",
+    )
+
+    (event,), (report,) = await world.reflect()
+
+    assert event.copies[0].entry_id == report.merged_entry_id
+    assert await world.live_episodes() == [report.merged_entry_id]
+    assert await repo.get_members_with_type("cl_case") == [("case_1", "case")]
 
 
 async def test_update_merge_replaces_the_previous_merge(

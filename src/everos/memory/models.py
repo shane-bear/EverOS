@@ -62,6 +62,8 @@ class CanonicalMessage(BaseModel):
     session_id: str
     sender_id: str
     sender_name: str | None = None
+    sender_name_explicit: bool = False
+    """Only a name supplied on this turn can identify a shared-ID speaker."""
     role: _Role
     timestamp: dt.datetime
     content_items: list[dict[str, Any]] = Field(default_factory=list)
