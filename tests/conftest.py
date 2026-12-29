@@ -16,11 +16,26 @@ Cross-suite fixtures:
 
 from __future__ import annotations
 
+# Hermetic guard, before anything can import pymilvus (see the module).
+import tests._dotenv_guard  # noqa: F401  isort: skip
+
+# First import in the test process, on purpose. everos/__init__.py registers
+# the MSVC runtime DLL directory with the Windows loader, and that only helps
+# extensions imported *after* it -- sqlalchemy imports greenlet the moment it
+# is imported, and a test module's first line is often `from sqlmodel import`.
+# Any host application that imports sqlalchemy before everos has the same
+# problem; the package-init hook cannot reach it. Until a startup .pth ships
+# the registration for every interpreter in the environment, this line keeps
+# the suite meaningful on a Windows machine without the VC++ redistributable.
+import everos  # noqa: F401  isort: skip
+
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.fakes.storage import Storage, StorageView, make_storage, open_storage_view
 
 _FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _LONG_CONV_PATH = _FIXTURE_DIR / "long_conversation_locomo_caroline_melanie.json"
@@ -43,89 +58,93 @@ def _isolate_everos_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setenv("EVEROS_ROOT", str(tmp_path))
 
 
+def _reset_table_write_locks() -> None:
+    """Drop the per-table write-lock pools between tests.
+
+    Same hazard as ``_partition_locks`` above, one layer down: the pools are
+    class attributes, so a lock first acquired in one test's loop is handed to
+    the next test's loop and raises "bound to a different event loop". Each
+    backend ships the hook for exactly this -- three unit modules already call
+    it by hand, which is the tell that it belongs here instead.
+
+    The Milvus hook is behind an import guard because pymilvus is an optional
+    extra and the suite has to run without it.
+    """
+    from everos.infra.persistence.lancedb._base.repository import LanceRepoBase
+
+    LanceRepoBase._reset_locks_for_tests()
+    try:
+        from everos.infra.persistence.milvus.repository import MilvusRepoBase
+    except ImportError:
+        return
+    MilvusRepoBase._reset_locks_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _keep_token_counter_warmup_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``Application.start`` warms tiktoken's encoding, which a fresh machine
+    downloads. Answer the probe locally so no test reaches the network; the
+    warm-up itself is tested with its own fakes in ``test_warmup.py``."""
+    monkeypatch.setattr("everos.service._warmup.encode", lambda text: [])
+
+
 @pytest.fixture(autouse=True)
 def _reset_settings_cache() -> Iterator[None]:
     import structlog
 
-    from everos.component.utils import datetime as dt_module
+    from everos.config import load_settings
+    from everos.core.locks import LOCKS
+    from everos.core.utils import datetime as dt_module
+
+    # ``structlog.testing.capture_logs`` swaps structlog's global
+    # configuration, and every application build (``configure_process``)
+    # installs the production one. Reset structlog to defaults around every
+    # test so neither leaks into the next one.
+    # ``LOCKS`` caches one ``asyncio.Lock`` per (kind, key) -- session,
+    # owner and partition locks -- and never evicts it — correct for a single-loop
+    # production process, wrong across tests: pytest-asyncio gives each
+    # test its own event loop, so the second test to touch a partition
+    # gets a lock bound to a dead loop and the strategy dies with
+    # ``RuntimeError: ... is bound to a different event loop``. It hits
+    # the parametrised suites hardest, where both backends replay the
+    # same agent ids, and it surfaces as a dead-lettered OME run rather
+    # than a test error — reported as a flake on whichever parameter
+    # happens to run second.
+    structlog.reset_defaults()
+    load_settings.cache_clear()
+    dt_module._display_tz.cache_clear()
+    LOCKS.reset()
+    _reset_table_write_locks()
+    yield
+    structlog.reset_defaults()
+    load_settings.cache_clear()
+    dt_module._display_tz.cache_clear()
+    LOCKS.reset()
+    _reset_table_write_locks()
+
+
+@pytest.fixture
+async def storage(tmp_path: Path) -> AsyncIterator[Storage]:
+    """Real storage (system DB + LanceDB index) over the test's memory root."""
+    built = make_storage(tmp_path)
+    yield built
+    await built.aclose()
+
+
+@pytest.fixture
+async def storage_view(tmp_path: Path) -> AsyncIterator[StorageView]:
+    """A read-back handle on the storage an application writes under the root.
+
+    For tests that drive a whole application (which owns its connections)
+    and then assert on what it stored. Built on the backend the settings
+    select, so a fixture that picks the backend must be requested first.
+    """
     from everos.config import load_settings
 
-    # ``configure_logging`` (called by some e2e fixtures / the CLI entry)
-    # sets ``cache_logger_on_first_use=True``; once a logger is cached,
-    # ``structlog.testing.capture_logs`` can no longer intercept events,
-    # which silently breaks log-assertion tests that run *after* it in the
-    # same process. Reset structlog to defaults around every test so that
-    # global config never leaks across the suite.
-    structlog.reset_defaults()
     load_settings.cache_clear()
-    dt_module._display_tz.cache_clear()
-    yield
-    structlog.reset_defaults()
-    load_settings.cache_clear()
-    dt_module._display_tz.cache_clear()
-
-
-@pytest.fixture(autouse=True)
-def _reset_llm_readiness() -> Iterator[None]:
-    """Keep process-local LLM call outcomes from leaking between tests."""
-    from everos.component.llm import readiness
-
-    readiness._reset_for_tests()
-    yield
-    readiness._reset_for_tests()
-
-
-@pytest.fixture(autouse=True)
-def _reset_embedding_capability_singleton() -> Iterator[None]:
-    """Force embedding capability to ``available=False`` for every test.
-
-    ``get_embedding_capability()`` lazily builds a process-wide singleton
-    on first call (see ``component.embedding.accessor``). Leaving the
-    cache as ``None`` between tests lets the accessor read ambient
-    settings — ``~/.everos/everos.toml`` on a developer machine, ``.env``
-    when loaded — which turns test outcomes into a function of the host
-    environment. Pre-seeding a ``Capability(provider=None)`` keeps the
-    suite hermetic: any body-guard that reads ``.available`` sees
-    ``False`` unless the test explicitly opts in by re-assigning
-    ``acc._capability`` (or patching the strategy module's own
-    ``get_embedding_capability`` reference).
-    """
-    import everos.component.embedding.accessor as acc
-    from everos.component.embedding import EmbeddingCapability
-
-    acc._capability = EmbeddingCapability(provider=None)
-    yield
-    acc._capability = None
-
-
-@pytest.fixture(autouse=True)
-def _reset_rerank_capability_singleton() -> Iterator[None]:
-    """Force rerank capability to ``available=False`` for every test.
-
-    See :func:`_reset_embedding_capability_singleton` for rationale — the
-    rerank accessor has the same lazy-singleton shape.
-    """
-    import everos.component.rerank.accessor as acc
-    from everos.component.rerank import RerankCapability
-
-    acc._capability = RerankCapability(provider=None)
-    yield
-    acc._capability = None
-
-
-@pytest.fixture(autouse=True)
-def _reset_multimodal_capability_singleton() -> Iterator[None]:
-    """Force multimodal capability to ``available=False`` for every test.
-
-    See :func:`_reset_embedding_capability_singleton` for rationale — the
-    multimodal accessor has the same lazy-singleton shape.
-    """
-    import everos.component.multimodal.accessor as acc
-    from everos.component.multimodal import MultimodalLLMCapability
-
-    acc._capability = MultimodalLLMCapability(provider=None)
-    yield
-    acc._capability = None
+    view = open_storage_view(tmp_path)
+    yield view
+    await view.aclose()
 
 
 @pytest.fixture(scope="session")

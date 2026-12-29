@@ -13,104 +13,51 @@ the multi-BM25-column pattern.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from typing import ClassVar
 
-from everalgo.types import Candidate
+from everos.memory.models import AgentCase
+from everos.memory.ports import AgentCaseIndex, Filter
 
-from everos.infra.persistence.lancedb import AgentCase, get_table
-
-from .base import (
-    RecallerDeps,
-    build_or_query_multi_column,
-    cosine_score_from_distance,
-    row_to_candidate,
-)
+from .base import RecallerDeps, RecallResult, from_hits
 
 
 class AgentCaseRecaller:
-    """BM25 (dual-column) + vector recall over the LanceDB ``agent_case`` table."""
+    """BM25 (dual-column) + vector recall over the agent-case index.
+
+    Args:
+        deps: Shared recaller dependencies (tokenizer).
+        index: The agent-case index port.
+    """
 
     kind: ClassVar[str] = "agent_case"
     everalgo_memory_type: ClassVar[str] = "case"
-    text_field: ClassVar[str] = "task_intent"
 
-    def __init__(self, deps: RecallerDeps) -> None:
+    def __init__(self, deps: RecallerDeps, index: AgentCaseIndex) -> None:
         self._deps = deps
+        self._index = index
 
     async def sparse_recall(
-        self, query: str, where: str, *, limit: int
-    ) -> list[Candidate]:
-        """Dual-column BM25 recall via OR-mode BooleanQuery per column.
+        self, query: str, where: Filter, *, limit: int
+    ) -> RecallResult[AgentCase]:
+        """Dual-column BM25 recall in OR mode, per column.
 
-        Each tokenised term becomes a ``SHOULD`` clause so a single
+        Any tokenised term may match (``build_or_query``) so a single
         IDF≈0 token doesn't poison the column query (see
-        ``EpisodeRecaller.sparse_recall``). One BooleanQuery is built
+        ``EpisodeRecaller.sparse_recall``). One query is built
         per BM25 column (``MatchQuery`` is column-bound), then the
         two per-column result lists merge by id keeping the max score.
         """
-        column_queries = build_or_query_multi_column(
-            self._deps.tokenizer, query, AgentCase.BM25_FIELDS
-        )
-        if column_queries is None:
-            return []
-        table = await get_table(AgentCase.TABLE_NAME, AgentCase)
-
-        async def _query_one(column: str) -> list[dict]:
-            return (
-                await table.query()
-                .nearest_to_text(column_queries[column])
-                .where(where)
-                .limit(limit)
-                .to_list()
-            )
-
-        per_column = await asyncio.gather(
-            *(_query_one(col) for col in AgentCase.BM25_FIELDS),
-        )
-        # Merge by id, keep the max BM25 score across the two columns.
-        # task_intent hits typically score higher (the retrieval anchor);
-        # approach hits catch queries that match a step detail.
-        best: dict[str, dict] = {}
-        for rows in per_column:
-            for r in rows:
-                rid = r.get("id")
-                if not isinstance(rid, str):
-                    continue
-                score = float(r.get("_score", 0.0))
-                existing = best.get(rid)
-                if existing is None or score > float(existing.get("_score", 0.0)):
-                    merged = dict(r)
-                    merged["_score"] = score
-                    best[rid] = merged
-        merged_rows = sorted(
-            best.values(), key=lambda r: float(r.get("_score", 0.0)), reverse=True
-        )[:limit]
-        return [
-            row_to_candidate(r, source="keyword", score=float(r.get("_score", 0.0)))
-            for r in merged_rows
-        ]
+        terms = [term for term in self._deps.tokenizer.tokenize(query) if term]
+        if not terms:
+            return RecallResult.empty()
+        hits = await self._index.sparse_search(terms, where, limit=limit)
+        return from_hits(hits, source="keyword")
 
     async def dense_recall(
-        self, vector: Sequence[float], where: str, *, limit: int
-    ) -> list[Candidate]:
+        self, vector: Sequence[float], where: Filter, *, limit: int
+    ) -> RecallResult[AgentCase]:
         if not vector:
-            return []
-        table = await get_table(AgentCase.TABLE_NAME, AgentCase)
-        rows = (
-            await table.query()
-            .nearest_to(list(vector))
-            .distance_type("cosine")
-            .where(where)
-            .limit(limit)
-            .to_list()
-        )
-        return [
-            row_to_candidate(
-                r,
-                source="vector",
-                score=cosine_score_from_distance(r.get("_distance")),
-            )
-            for r in rows
-        ]
+            return RecallResult.empty()
+        hits = await self._index.dense_search(vector, where, limit=limit)
+        return from_hits(hits, source="vector")

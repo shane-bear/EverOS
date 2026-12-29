@@ -24,6 +24,11 @@ ALLOWED_TYPES = (
 TITLE_RE = re.compile(rf"^({'|'.join(ALLOWED_TYPES)})(\([A-Za-z0-9._/-]+\))?(!)?: .+")
 MAX_TITLE_LENGTH = 72
 
+# The peeled EverMind-AI/EverOS v1.8.0 tag, not a mutable local tag or a
+# subject pattern. Only commits reachable from this release belong to the
+# upstream import. See docs/engineering.md for the independent verification.
+UPSTREAM_RELEASE = "d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b"
+
 
 def _run_git(args: list[str]) -> str:
     return subprocess.check_output(["git", *args], text=True).strip()
@@ -38,7 +43,7 @@ def _default_range() -> str:
     pr_base = os.getenv("GITHUB_PR_BASE_SHA", "")
 
     if event_name.startswith("pull_request") and pr_base:
-        return f"{pr_base}..HEAD"
+        return _pull_request_range(pr_base)
 
     if before and before != ZERO_SHA:
         return f"{before}..{after}"
@@ -50,12 +55,36 @@ def _default_range() -> str:
     return f"{after}^..{after}"
 
 
-def _commit_rows(commit_range: str) -> list[tuple[str, str, str]]:
+def _pull_request_range(pr_base: str) -> str:
+    """The commits this PR adds, and nothing the base branch already had.
+
+    ``actions/checkout`` resolves a ``pull_request`` event to
+    ``refs/pull/N/merge``: the PR head merged into the *current* base tip.
+    ``pull_request.base.sha`` is a different commit -- the base tip from when
+    the PR was last synced. Everything the base branch gained in between
+    therefore falls inside ``base.sha..HEAD``, so one bad subject merged to
+    ``main`` fails every open PR until each of them rebases, blaming authors
+    for a commit they did not write.
+
+    The merge commit already names both sides, so ask it: first parent is the
+    base tip that was merged in, second is the PR head. A checkout that is not
+    a merge (a workflow taking ``head.sha`` directly) has one parent, and
+    there the reported base is the best answer available.
+    """
+    parents = _run_git(["rev-list", "--parents", "-n", "1", "HEAD"]).split()[1:]
+    if len(parents) == 2:
+        base_tip, pr_head = parents
+        return f"{base_tip}..{pr_head}"
+    return f"{pr_base}..HEAD"
+
+
+def _commit_rows(commit_range: str, *exclude: str) -> list[tuple[str, str, str]]:
     output = _run_git(
         [
             "log",
             "--format=%H%x00%s%x00%P",
             commit_range,
+            *(f"^{commit}" for commit in exclude),
         ]
     )
     if not output:
@@ -76,7 +105,12 @@ def _is_exempt(subject: str, parents: str) -> bool:
 
 def _validate(commit_range: str) -> list[str]:
     failures: list[str] = []
-    for commit, subject, parents in _commit_rows(commit_range):
+    rows = _commit_rows(commit_range)
+    if any(commit == UPSTREAM_RELEASE for commit, _, _ in rows):
+        # This range actually imports the release. Keep both sides of every
+        # merge above it: --first-parent would also hide fork topic commits.
+        rows = _commit_rows(commit_range, UPSTREAM_RELEASE)
+    for commit, subject, parents in rows:
         if _is_exempt(subject, parents):
             continue
 

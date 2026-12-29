@@ -1,4 +1,4 @@
-.PHONY: help install install-deps lint docs-check check-commits check-pr-title check-assets check-file-sizes check-deprecated-names check-github-docs check-cjk check-datetime openapi check-openapi format test integration package cov ci clean
+.PHONY: acceptance acceptance-purge help install install-deps lint docs-check check-commits check-pr-title check-assets check-file-sizes check-deprecated-names check-github-docs check-cjk check-datetime check-singletons openapi check-openapi format test integration package cov ci verify-parity clean
 
 help:
 	@echo "Targets:"
@@ -13,7 +13,8 @@ help:
 	@echo "  check-deprecated-names Block deprecated product names"
 	@echo "  check-github-docs Block legacy/internal branch-model residue in contributor docs"
 	@echo "  check-cjk     Scan for CJK outside the language-policy allowlist (advisory)"
-	@echo "  check-datetime Scan for code that bypasses component/utils/datetime (HARD gate, run via lint)"
+	@echo "  check-datetime Scan for code that bypasses core/utils/datetime (HARD gate, run via lint)"
+	@echo "  check-singletons Scan src/ for module-level singletons (HARD gate, run via lint)"
 	@echo "  openapi       Regenerate docs/openapi.json from the FastAPI app"
 	@echo "  check-openapi Verify docs/openapi.json matches app.openapi() (HARD gate, run via lint)"
 	@echo "  format        Format src/tests with ruff"
@@ -25,9 +26,14 @@ help:
 	@echo "  clean         Remove caches"
 
 # Sync deps from uv.lock; CI calls this directly. --frozen means "lock is the
-# source of truth — fail rather than update it".
+# source of truth — fail rather than update it". Then fetch the NLTK data the
+# nltk tokenizer reads, into the venv where NLTK looks for it, private to its
+# owner: NLTK >= 3.10 will not read data another account could write, which a
+# group-writable checkout (umask 002) would otherwise give it.
 install-deps:
 	uv sync --frozen
+	uv run --frozen python -m nltk.downloader -q -e -d .venv/nltk_data punkt_tab stopwords
+	chmod -R go-w .venv/nltk_data
 
 # One-stop dev setup: deps + pre-commit hooks (both pre-commit and commit-msg
 # stages — gitlint runs on commit-msg).
@@ -36,14 +42,15 @@ install: install-deps
 	uv run pre-commit install --hook-type commit-msg
 
 lint:
-	uv run ruff check src tests
-	uv run ruff format --check src tests
+	uv run ruff check src tests benchmarks
+	uv run ruff format --check src tests benchmarks
 	uv run lint-imports
 	uv run python scripts/check_repo_assets.py
 	uv run python scripts/check_file_sizes.py
 	uv run python scripts/check_deprecated_names.py
 	uv run python scripts/check_github_contributor_docs.py
 	uv run python scripts/check_datetime_discipline.py
+	uv run python scripts/check_singletons.py
 	uv run python scripts/dump_openapi.py --check
 
 docs-check:
@@ -87,10 +94,16 @@ check-cjk:
 
 # Datetime two-zone discipline scanner (see .claude/rules/datetime-handling.md).
 # Wired into `lint` (and therefore `ci`) as a HARD gate — any code that
-# bypasses ``component/utils/datetime`` (raw ``datetime.now()``,
+# bypasses ``core/utils/datetime`` (raw ``datetime.now()``,
 # ``time.time()``, naked ``datetime(...)`` constructor, etc.) fails the build.
 check-datetime:
 	uv run python scripts/check_datetime_discipline.py
+
+# Singleton gate (wired into `lint`, HARD). The application bootstrap builds
+# and injects every provider and connection; a module-level lazy slot, a
+# no-argument `get_*()` accessor or an import-time `*_repo` instance fails it.
+check-singletons:
+	uv run python scripts/check_singletons.py
 
 # OpenAPI schema export — produce docs/openapi.json from the FastAPI app.
 # Run this after touching any HTTP route / DTO; commit the result.
@@ -105,14 +118,35 @@ check-openapi:
 	uv run python scripts/dump_openapi.py --check
 
 format:
-	uv run ruff check --fix src tests
-	uv run ruff format src tests
+	uv run ruff check --fix src tests benchmarks
+	uv run ruff format src tests benchmarks
 
 test:
 	uv run pytest tests/unit -v
 
+# The differential tests compare against a checkout outside this repository, so all of
+# them skip when it is absent -- 269 of the 395 benchmark tests, and `make test` still
+# reported success. This target refuses to skip: run it before any evaluation, because a
+# number produced by an unverified harness is worse than no number.
+verify-parity:
+	BENCHMARK_PARITY_STRICT=1 uv run pytest tests/unit -q -k benchmark
+	uv run python benchmarks/audit/check_parity.py
+	uv run python benchmarks/audit/check_protocol.py
+	uv run python benchmarks/audit/coverage.py
+	uv run python benchmarks/audit/partition.py
+
 integration:
 	uv run pytest tests/integration -v
+
+# Real-server acceptance (not part of `ci`): real LLM / embedding through a
+# local proxy; needs OPENROUTER_API_KEY and DEEPINFRA_API_KEY in the shell.
+acceptance:
+	uv run pytest tests/acceptance -m acceptance -v
+
+# Purge against a real server with a local fake LLM / embedding / rerank:
+# no credentials, no spend.
+acceptance-purge:
+	uv run pytest tests/acceptance/purge -m acceptance -v
 
 package:
 	rm -rf dist .package-smoke

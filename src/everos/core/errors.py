@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from everos.config import missing_config_error
+
 
 class ErrorCode(StrEnum):
     """Machine-readable error codes returned in the API error envelope.
@@ -33,11 +35,16 @@ class ErrorCode(StrEnum):
     BAD_REQUEST = "BAD_REQUEST"
     UNSUPPORTED_FORMAT = "UNSUPPORTED_FORMAT"
     EXTERNAL_SERVICE_UNAVAILABLE = "EXTERNAL_SERVICE_UNAVAILABLE"
-    UPSTREAM_LLM_UNAVAILABLE = "UPSTREAM_LLM_UNAVAILABLE"
     CAPABILITY_UNAVAILABLE = "CAPABILITY_UNAVAILABLE"
     CONFIGURATION_ERROR = "CONFIGURATION_ERROR"
     INTERNAL_ERROR = "INTERNAL_ERROR"
     PROVIDER_NOT_CONFIGURED = "PROVIDER_NOT_CONFIGURED"
+    PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
+    QUEUE_SATURATED = "QUEUE_SATURATED"
+    SESSION_BUSY = "SESSION_BUSY"
+    PURGE_IN_PROGRESS = "PURGE_IN_PROGRESS"
+    CROSS_SITE_REFUSED = "CROSS_SITE_REFUSED"
+    PURGE_NONCE_INVALID = "PURGE_NONCE_INVALID"
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +97,36 @@ class FilterError(InvalidInputError):
     """A caller-supplied filter expression is invalid or malformed."""
 
 
+class SessionBufferQuarantinedError(InvalidInputError):
+    """The session's buffered messages were set aside after repeated failures.
+
+    Boundary detection answered, but with an unusable reply, on several
+    consecutive calls for one session: the buffer holds something the model
+    cannot segment. Rather than fail every later call on that session for
+    good, the stage moves the buffer (and this call's messages) to the
+    ``quarantine`` track and lets the session continue. Infrastructure
+    failures (no quota, network) are not counted: those are transient and
+    propagate as :class:`ExternalServiceError` instead.
+    """
+
+
+class EmbeddingInputError(InvalidInputError):
+    """The embedding provider rejected the input itself, not the request.
+
+    Deliberately in the domain branch rather than under
+    :class:`EmbeddingServiceError`: the cascade worker retries the whole
+    ``ExternalServiceError`` branch, and a text the provider refuses -- over the
+    model's token limit, empty, malformed -- is refused identically every time.
+    Retrying it burns the row's budget and, because the worker holds its slot
+    across the backoff, blocks the rows queued behind it. Measured once at
+    8 unembeddable rows stalling 220 good ones.
+
+    A row that raises this is marked permanently failed and surfaces in
+    ``cascade fix``, which is the correct destination: the md has to change
+    before the embedding can ever succeed.
+    """
+
+
 class PathTraversalError(DomainError):
     """A write target resolved outside the configured memory root.
 
@@ -106,6 +143,55 @@ class UnsupportedModalityError(DomainError):
 
     Wraps everalgo's ``NotImplementedError`` / dispatch ``ValueError`` so
     the caller gets a stable 415 instead of a raw 500.
+    """
+
+
+class PayloadTooLargeError(DomainError):
+    """An ``async_mode`` memorize request exceeds ``max_payload_bytes``.
+
+    The batch was **not** accepted. The API layer maps it to HTTP 413; the
+    caller should split the batch or send it synchronously.
+    """
+
+
+class QueueSaturatedError(DomainError):
+    """The async memorize queue is at its per-session or global cap.
+
+    The batch was **not** accepted. The API layer maps it to HTTP 429; the
+    caller must retry later or buffer the batch itself -- never drop it.
+    """
+
+
+class SessionBusyError(DomainError):
+    """A memory deletion found its session still being memorized.
+
+    Nothing was deleted. The API layer maps it to HTTP 503 ``SESSION_BUSY``;
+    the caller retries later.
+    """
+
+
+class PurgeInProgressError(DomainError):
+    """A write named the app / project a running purge is clearing.
+
+    Nothing was written. The API layer maps it to HTTP 409
+    ``PURGE_IN_PROGRESS``; the message names the job to poll, and the caller
+    resends once that job has ended.
+    """
+
+
+class PurgeNonceInvalidError(DomainError):
+    """A purge confirmation named an unknown, expired or already-used nonce.
+
+    Nothing was deleted. The API layer maps it to HTTP 404
+    ``PURGE_NONCE_INVALID``; the caller requests a new nonce.
+    """
+
+
+class DeletionIncompleteError(AppError):
+    """A memory deletion failed after it had started removing things.
+
+    Part of the scope may be gone. Sending the same request again finishes
+    it. The API layer maps it to HTTP 500.
     """
 
 
@@ -139,6 +225,14 @@ class VectorStoreBusyError(ExternalServiceError):
     contended or slow table is exactly the transient condition retrying is
     for. Under :class:`VectorStoreError` the row would be marked permanently
     failed and need a manual ``cascade fix``.
+    """
+
+
+class MemoryRootLockedError(InfrastructureError):
+    """Another process holds this memory root's exclusive lock.
+
+    A running ``everos server`` (or an exclusive CLI command) holds it; the
+    caller stops that process first or tries again later.
     """
 
 
@@ -176,6 +270,15 @@ class MultimodalNotEnabledError(CapabilityError):
     """
 
 
+class TokenizerAssetError(CapabilityError):
+    """The token-counting encoding the algorithm library needs is unavailable.
+
+    Raised at startup when tiktoken's ``o200k_base`` encoding can neither be
+    read from its cache nor downloaded (offline host, TLS interception).
+    Admin action: allow the one-time download, or ship the cached file.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Configuration branch — misconfiguration detected at runtime
 # ---------------------------------------------------------------------------
@@ -186,6 +289,29 @@ class ConfigurationError(AppError):
 
     Raised when a mandatory setting (e.g. embedding model, rerank provider)
     is not configured but the code path requires it.
+    """
+
+
+class IndexSchemaMismatchError(ConfigurationError):
+    """Base for "the stored index does not match the current configuration".
+
+    Each backend raises its own subclass with its own wording, but every
+    caller wants the same thing: tell the operator what drifted and stop,
+    because there is no online migration. The common base exists so the CLI
+    can render the message without importing a concrete backend -- importing
+    the Milvus one would drag in an optional extra.
+    """
+
+
+class EmbeddingProvenanceError(ConfigurationError):
+    """The configured embedding does not match what this index was built with.
+
+    Covers both halves of that check: a model whose output is narrower than
+    the configured vector column (nothing would ever be storable), and a
+    model name that differs from the one recorded when the index was built
+    (the stored vectors are not comparable to anything the new model
+    produces). Both are recoverable only by changing configuration back or
+    rebuilding, so this is raised before any index is opened for use.
     """
 
 
@@ -221,11 +347,6 @@ class ProviderNotConfiguredError(ConfigurationError):
         feature: str | None = None,
         alternative_hint: str | None = None,
     ) -> None:
-        # Lazy import: `config_hints` -> `core.persistence` -> `core.persistence
-        # .markdown.writer` imports `PathTraversalError` from this module, so a
-        # module-level import here would be circular.
-        from everos.component.utils.config_hints import missing_config_error
-
         self.provider = provider
         self.feature = feature
         self.alternative_hint = alternative_hint
@@ -246,3 +367,14 @@ class ProviderNotConfiguredError(ConfigurationError):
 # Renamed in v0.2 — old names kept for external consumers.
 DocumentAlreadyExistsError = DuplicateDocumentError
 ValidationError = InvalidInputError
+
+
+class LLMNotConfiguredError(RuntimeError):
+    """Raised when an LLM section is missing ``api_key`` or ``base_url``.
+
+    A ``RuntimeError`` rather than an ``AppError``: it is raised while the
+    application is assembled and by use cases that need a model. The HTTP
+    API answers it with 422 ``PROVIDER_NOT_CONFIGURED``, like
+    :class:`ProviderNotConfiguredError`. It lives here so a use case can
+    raise it without depending on the LLM provider package.
+    """

@@ -10,7 +10,7 @@ from everos.component.llm import readiness
 
 
 def test_initial_state_is_unknown_not_a_claim_of_provider_health() -> None:
-    state = readiness.get_llm_readiness()
+    state = readiness.LLMReadiness()
     assert state.healthy is None
     assert state.last_success_at is None
     assert state.last_failure_at is None
@@ -26,10 +26,9 @@ def test_failures_accumulate_without_retaining_sensitive_messages(
     times = iter([first, second])
     monkeypatch.setattr(readiness, "get_utc_now", lambda: next(times))
 
-    readiness.record_llm_failure(TimeoutError("secret provider response"))
-    readiness.record_llm_failure(ConnectionError("https://key@example.test"))
-
-    state = readiness.get_llm_readiness()
+    state = readiness.LLMReadiness()
+    state.record_failure(TimeoutError("secret provider response"))
+    state.record_failure(ConnectionError("https://key@example.test"))
     assert state.healthy is False
     assert state.last_failure_at == second
     assert state.consecutive_failures == 2
@@ -46,10 +45,9 @@ def test_success_clears_streak_but_preserves_last_failure_time(
     times = iter([failed_at, succeeded_at])
     monkeypatch.setattr(readiness, "get_utc_now", lambda: next(times))
 
-    readiness.record_llm_failure(TimeoutError())
-    readiness.record_llm_success()
-
-    state = readiness.get_llm_readiness()
+    state = readiness.LLMReadiness()
+    state.record_failure(TimeoutError())
+    state.record_success()
     assert state.healthy is True
     assert state.last_success_at == succeeded_at
     assert state.last_failure_at == failed_at
