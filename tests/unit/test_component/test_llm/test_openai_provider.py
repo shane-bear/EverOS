@@ -19,6 +19,7 @@ from everalgo.llm import LLMMessage, StrictOutputModel
 from pydantic import ValidationError
 
 from everos.component.llm import LLMCallError, OpenAIProvider, TokenUsage
+from everos.core.context import conversation_scope
 
 _VALID = '{"text": "ok"}'
 
@@ -33,9 +34,11 @@ class _Upstream:
     def __init__(self, *responses: httpx.Response | Callable[[], Any]) -> None:
         self._responses = list(responses)
         self.bodies: list[dict[str, Any]] = []
+        self.headers: list[httpx.Headers] = []
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         self.bodies.append(json.loads(request.content))
+        self.headers.append(request.headers)
         response = self._responses.pop(0)
         if callable(response):
             return await response()
@@ -366,6 +369,57 @@ async def test_observer_sees_a_refused_completion() -> None:
 # ---------------------------------------------------------------------------
 # Request shape
 # ---------------------------------------------------------------------------
+
+
+async def test_go_scopes_concurrent_calls_and_preserves_session_on_resend() -> None:
+    upstream = _Upstream(*(_completion() for _ in range(5)))
+    provider = _provider(
+        upstream, base_url="https://opencode.ai/inference/go/openai/v1/"
+    )
+    headers = {"X-Trace": "keep", "X-OpenCode-Session": "not-a-global-session"}
+
+    async def extract(session: str, app: str, project: str) -> None:
+        with conversation_scope(session, app, project):
+            await asyncio.sleep(0)
+            await provider.achat(
+                _prompt(), response_format=_Reply, extra_headers=headers
+            )
+
+    await asyncio.gather(
+        extract("private-id", "app", "one"),
+        extract("private-id", "app", "two"),
+        extract("private-id", "app2", "one"),
+        extract("different", "app", "one"),
+    )
+    await extract("private-id", "app", "one")
+    ids = [h["x-opencode-session"] for h in upstream.headers]
+    assert len(set(ids[:4])) == 4
+    assert ids[4] in ids[:4]
+    assert all(len(value) == 64 and "private-id" not in value for value in ids)
+    assert all(h["user-agent"].startswith("EverOS/") for h in upstream.headers)
+    assert all(h["x-trace"] == "keep" for h in upstream.headers)
+    assert headers["X-OpenCode-Session"] == "not-a-global-session"
+
+
+async def test_go_reuses_the_standalone_id_for_internal_retries() -> None:
+    upstream = _Upstream(_completion("bad json"), _completion(), _completion())
+    provider = _provider(
+        upstream, base_url="https://opencode.ai/inference/go/openai/v1"
+    )
+    await provider.achat(_prompt(), response_format=_Reply)
+    await provider.achat(_prompt(), response_format=_Reply)
+    first, retry, separate = [h["x-opencode-session"] for h in upstream.headers]
+    assert first == retry
+    assert first != separate
+    assert provider.readiness.last_failure_at is None
+
+
+async def test_other_endpoints_do_not_receive_go_headers() -> None:
+    upstream = _Upstream(_completion())
+    with conversation_scope("session", "app", "studio"):
+        await _provider(upstream).achat(_prompt(), response_format=_Reply)
+    assert "x-opencode-session" not in upstream.headers[0]
+    assert not upstream.headers[0]["user-agent"].startswith("EverOS/")
 
 
 async def test_unset_temperature_is_not_sent() -> None:

@@ -36,6 +36,16 @@ class HealthCapabilities(BaseModel):
     parser: bool
 
 
+class LLMReadinessBlock(BaseModel):
+    """Outcome of the latest real call on the episode provider, if any."""
+
+    healthy: bool | None
+    last_success_at: datetime | None
+    last_failure_at: datetime | None
+    consecutive_failures: int
+    last_error_type: str | None
+
+
 class CascadeHealthBlock(BaseModel):
     """Readiness of the md → LanceDB projection (cascade) subsystem.
 
@@ -122,6 +132,7 @@ class HealthResponse(BaseModel):
     server and not from another one on the same port."""
     capabilities: HealthCapabilities
     disabled_features: list[str]
+    llm_readiness: LLMReadinessBlock
     cascade: CascadeHealthBlock | None = None
     """Present while the started application runs the cascade; ``None``
     otherwise (disabled, or the application was never started)."""

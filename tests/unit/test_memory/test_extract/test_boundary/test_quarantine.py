@@ -29,6 +29,7 @@ from everalgo.llm import LLMOutputError
 from everalgo.testing import FakeLLMClient
 from sqlmodel import SQLModel
 
+from everos.component.llm import LLMCallError
 from everos.config import BoundaryDetectionSettings, SqliteSettings
 from everos.core.errors import LLMServiceError, SessionBufferQuarantinedError
 from everos.infra.persistence import MemoryRoot
@@ -206,6 +207,34 @@ async def test_a_usable_reply_resets_the_count() -> None:
         with pytest.raises(LLMOutputError):  # the count starts again at one
             await stage.add("s1", 3)
         assert (await stage.tracks("s1"))["quarantine"] == []
+
+
+async def test_provider_validation_failure_gets_just_one_corrected_request() -> None:
+    """Provider validation precedes the operator; never resend an exhausted prompt."""
+    async with _Stage() as stage:
+        await stage.defer("s1", 1)
+        stage.replies = [
+            LLMCallError("failed validation", reason="invalid_reply"),
+            LLMCallError("failed validation", reason="invalid_reply"),
+        ]
+        with pytest.raises(LLMCallError) as caught:
+            await stage.add("s1", 2)
+        assert caught.value.reason == "invalid_reply"
+        first, repair = stage.llm.calls
+        assert "Do not repeat or quote" not in str(first.messages)
+        assert "Do not repeat or quote" in str(repair.messages)
+        assert (await stage.tracks("s1"))["memorize"] == _ids(_payload("s1", 1))
+
+
+async def test_model_timeout_keeps_the_buffer_without_retrying() -> None:
+    async with _Stage() as stage:
+        await stage.defer("s1", 1)
+        stage.replies = [TimeoutError("model timed out")]
+        with pytest.raises(LLMServiceError) as caught:
+            await stage.add("s1", 2)
+        assert isinstance(caught.value.__cause__, TimeoutError)
+        assert stage.llm.call_count == 1
+        assert (await stage.tracks("s1"))["memorize"] == _ids(_payload("s1", 1))
 
 
 async def test_infrastructure_failures_are_neither_retried_nor_counted() -> None:

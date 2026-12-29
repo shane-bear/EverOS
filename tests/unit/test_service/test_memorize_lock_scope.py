@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from everos.core.context import conversation_identity, conversation_scope
 from everos.memory import IngestResult
 from everos.memory.extract.boundary import BoundaryOutcome
 from everos.service import MemoryService
@@ -23,12 +24,14 @@ class _Gate:
 
     def __init__(self) -> None:
         self.inside: list[str] = []
+        self.scopes: list[tuple[str, ...]] = []
         self.release = asyncio.Event()
         self.entered = asyncio.Event()
 
     async def detect(self, ingested: IngestResult, **_: Any) -> BoundaryOutcome:
         key = f"{ingested.project_id}/{ingested.session_id}"
         self.inside.append(key)
+        self.scopes.append(conversation_identity())
         self.entered.set()
         await self.release.wait()
         self.inside.remove(key)
@@ -65,6 +68,17 @@ async def test_same_session_in_different_projects_runs_side_by_side(
     assert sorted(gate.inside) == ["p1/s", "p2/s"]  # both inside at once
     gate.release.set()
     await asyncio.gather(a, b)
+
+
+async def test_flush_rebinds_the_original_conversation(
+    mm: MemoryService, gate: _Gate
+) -> None:
+    gate.release.set()
+    payload = {"session_id": "s", "app_id": "a", "project_id": "p", "messages": []}
+    with conversation_scope("other", "a", "p"):
+        await mm._memorize(payload, is_final=True)
+        assert conversation_identity() == ("memory", "a", "p", "other")
+    assert gate.scopes == [("memory", "a", "p", "s")]
 
 
 async def test_same_scope_still_serialises(mm: MemoryService, gate: _Gate) -> None:

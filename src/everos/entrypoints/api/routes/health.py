@@ -13,6 +13,7 @@ from everos.entrypoints.api.schemas import (
     CascadeHealthBlock,
     HealthCapabilities,
     HealthResponse,
+    LLMReadinessBlock,
     MemorizeQueueHealthBlock,
 )
 
@@ -26,7 +27,9 @@ async def health(app: ApplicationDep) -> HealthResponse:
     ``status`` stays ``"ok"`` whenever the process is up — the HTTP code
     is a *liveness* signal and a degraded cascade must not trigger a
     restart (a crash-loop fixes neither a bad md file nor disk bloat).
-    The ``cascade`` block is the *readiness* signal: ``healthy=false``
+    ``llm_readiness.healthy`` stays null until the primary provider has
+    completed a call. Reading it never issues a billable request.
+    The ``cascade`` block reports projection readiness: ``healthy=false``
     with human-readable ``reasons`` **only** when the projection pipeline
     itself is stuck (drain failing, optimize stuck, version cleanup
     stalled). ``failed_permanent`` — files awaiting ``cascade fix`` — is
@@ -40,6 +43,7 @@ async def health(app: ApplicationDep) -> HealthResponse:
         pid=os.getpid(),
         capabilities=HealthCapabilities(**dataclasses.asdict(report.providers)),
         disabled_features=report.disabled_features,
+        llm_readiness=LLMReadinessBlock(**dataclasses.asdict(app.llm_readiness)),
         cascade=(
             None
             if report.cascade is None

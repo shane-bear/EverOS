@@ -262,11 +262,12 @@ async def test_embedding_service_error_routes_to_503(client: AsyncClient) -> Non
 
 
 async def test_llm_service_error_routes_to_503(client: AsyncClient) -> None:
-    """LLMServiceError (InfrastructureError subclass) → 503 via MRO."""
+    """Provider details are private even on the generic LLM service error."""
     resp = await client.get("/raise/llm")
     assert resp.status_code == 503
     data = resp.json()
     assert data["error"]["code"] == "EXTERNAL_SERVICE_UNAVAILABLE"
+    assert "LLM rate limit exceeded" not in resp.text
     _assert_envelope(data, path="/raise/llm")
 
 

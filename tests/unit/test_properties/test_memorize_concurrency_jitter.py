@@ -58,7 +58,7 @@ from sqlalchemy import select
 from sqlmodel import SQLModel
 
 from everos.config import SqliteSettings, load_settings
-from everos.core.errors import SessionBufferQuarantinedError
+from everos.core.errors import LLMServiceError, SessionBufferQuarantinedError
 from everos.infra.persistence import MemoryRoot
 from everos.infra.persistence.sqlite import (
     SqliteMemcellStore,
@@ -253,7 +253,13 @@ async def _jittered(
                 run.consecutive_failures[session] = 0
                 event("call: session buffer quarantined")
                 return
-            except LLMOutputError:
+            except LLMServiceError as exc:
+                if isinstance(exc.__cause__, TimeoutError):
+                    run.note(f"call#{k} -> boundary timeout")
+                    unknown[session].update(ids)
+                    event("call: boundary timeout")
+                    return
+                assert isinstance(exc.__cause__, LLMOutputError)
                 run.note(f"call#{k} -> boundary failed")
                 unknown[session].update(ids)
                 run.consecutive_failures[session] += 1

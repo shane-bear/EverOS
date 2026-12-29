@@ -25,6 +25,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 
+from everos.core.errors import LLMServiceError
 from everos.memory.models import MemorizeTask
 from everos.memory.ports import LOST_STATUS_WRITE, REPLAYS_EXHAUSTED_PREFIX
 
@@ -51,10 +52,10 @@ _OPAQUE_ERROR_MODULES = ("sqlalchemy", "sqlite3", "aiosqlite")
 
 
 def error_summary(exc: BaseException) -> str:
-    """``last_error`` for a failed batch: the type, plus the message unless
-    the exception comes from the storage layer (whose messages embed SQL and
-    parameters)."""
+    """Keep provider bodies and storage parameters out of ``GET /tasks``."""
     name = type(exc).__name__
+    if isinstance(exc, LLMServiceError):
+        return f"{name}: upstream LLM request failed"
     module = type(exc).__module__ or ""
     if module.split(".", 1)[0] in _OPAQUE_ERROR_MODULES:
         return f"{name}: storage error (details in the server log)"

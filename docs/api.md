@@ -66,6 +66,11 @@ answered a dimension probe **when the process started**, not whether it is
 reachable now -- a service that recovers later keeps reading `false` until
 the next restart. There is no `capabilities.llm`: the server does not start
 without an extraction LLM, so a running server always has one.
+In the studio fork, `llm_readiness.healthy` reports the outcome of the last
+completed call on the episode provider (including tasks sharing that client).
+It is `null` before the first call. A failed call updates the failure time,
+streak and exception class without exposing its message. A success clears the
+streak. Reading health neither calls the provider nor changes HTTP liveness.
 
 `/api/v2` is the canonical prefix, aligned with the EverOS Cloud API. Every
 business endpoint is **also** served under `/api/v1`, kept as a legacy

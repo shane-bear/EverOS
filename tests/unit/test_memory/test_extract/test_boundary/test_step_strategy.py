@@ -52,6 +52,7 @@ from everos.memory.extract.boundary import (
 from everos.memory.extract.ingest import service as ingest
 from tests.fakes import (
     InMemorySenderNameStore,
+    boundary_reply,
     bundled_instructions,
     unused_raw_file_builder,
 )
@@ -173,6 +174,30 @@ class _Stage:
 
 def _texts(outcome: BoundaryOutcome) -> list[list[str]]:
     return [[item.content for item in cell.items] for cell in outcome.cells]
+
+
+@pytest.mark.parametrize("strategy", ["step", "batch"])
+async def test_echo_retry_repairs_only_the_rejected_window(
+    strategy: Literal["step", "batch"],
+) -> None:
+    ok = _step_reply(False) if strategy == "step" else boundary_reply()
+    replies = iter(["echoed conversation: m1", "invalid JSON", ok, ok])
+    llm = FakeLLMClient(handler=lambda *_args, **_kwargs: next(replies))
+    async with _Stage(detector=BoundaryDetector(llm=llm), strategy=strategy) as stage:
+        assert (await stage.add([1, 2, 3])).status == "accumulated"
+        await stage.add([4])
+        assert len(await stage.buffered()) == 4
+
+    first, corrected, repeated, following = (
+        " ".join(str(message.content) for message in call.messages)
+        for call in llm.calls
+    )
+    assert "Do not repeat or quote" not in first
+    assert "Do not repeat or quote the conversation" in corrected
+    assert "Return only the JSON object" in corrected
+    assert "echoed conversation" not in corrected
+    assert repeated == corrected
+    assert "Do not repeat or quote" not in following
 
 
 async def test_the_first_two_messages_never_reach_the_model() -> None:

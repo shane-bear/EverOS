@@ -33,7 +33,11 @@ from sqlmodel import SQLModel
 
 from everos.config import SqliteSettings
 from everos.config.settings import AsyncQueueSettings
-from everos.core.errors import PayloadTooLargeError, QueueSaturatedError
+from everos.core.errors import (
+    LLMServiceError,
+    PayloadTooLargeError,
+    QueueSaturatedError,
+)
 from everos.core.utils.datetime import get_utc_now
 from everos.infra.persistence import MemoryRoot
 from everos.infra.persistence.sqlite import (
@@ -1097,6 +1101,23 @@ async def test_corrupt_payload_fails_its_own_row_and_the_pass_goes_on(
     assert bad is not None and bad.status == "failed"
     assert bad.last_error is not None and bad.last_error.startswith("JSONDecodeError")
     assert good is not None and good.status == "success"
+
+
+async def test_provider_details_are_not_stored_for_tasks(
+    repo: MemorizeInboxRepo,
+) -> None:
+    async def fail(payload: dict[str, Any], **_: Any) -> MemorizeResult:
+        raise LLMServiceError("private provider response")
+
+    _wiring["deliver"] = fail
+    worker = _worker(_settings(max_attempts=1))
+    await _enqueue_all(worker, ("r1", "s1"))
+    await worker.drain_once()
+
+    row = await repo.find_one(request_id="r1")
+    assert row is not None and row.status == "failed"
+    assert row.last_error and row.last_error.startswith("LLMServiceError:")
+    assert "private provider response" not in row.last_error
 
 
 async def test_storage_errors_are_not_echoed_in_last_error(

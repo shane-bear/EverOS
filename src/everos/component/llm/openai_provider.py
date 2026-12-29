@@ -30,6 +30,8 @@ from __future__ import annotations
 
 __all__ = ["OpenAIProvider", "ResponseFormatMode"]
 
+import hashlib
+import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -37,10 +39,13 @@ import openai
 from everalgo.llm import to_openai_response_format
 from pydantic import BaseModel, ValidationError
 
+from everos import __version__
+from everos.core.context import conversation_identity
 from everos.core.observability.logging import get_logger
 
 from .errors import LLMCallError
 from .observer import LLMCallObserver, NullObserver, TokenUsage
+from .readiness import LLMReadiness
 
 if TYPE_CHECKING:
     import httpx
@@ -149,6 +154,11 @@ class OpenAIProvider:
             if retries < 0:
                 raise ValueError(f"{name} must be >= 0, got {retries}")
         self._model = model
+        self.readiness = LLMReadiness()
+        self._opencode_go = (
+            base_url is not None
+            and base_url.rstrip("/") == "https://opencode.ai/inference/go/openai/v1"
+        )
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._extra: dict[str, Any] = dict(extra or {})
@@ -197,7 +207,25 @@ class OpenAIProvider:
             max_tokens=max_tokens,
             extra=extra,
         )
-        return await self._request_valid_reply(request, response_format)
+        if self._opencode_go:
+            # A shared provider serves concurrent conversations. Bind once per
+            # logical call, never on the SDK client or on an individual retry.
+            scope = json.dumps(conversation_identity()).encode()
+            headers = {
+                k: v
+                for k, v in (request.get("extra_headers") or {}).items()
+                if k.lower() not in {"user-agent", "x-opencode-session"}
+            }
+            headers["User-Agent"] = f"EverOS/{__version__}"
+            headers["x-opencode-session"] = hashlib.sha256(scope).hexdigest()
+            request["extra_headers"] = headers
+        try:
+            text = await self._request_valid_reply(request, response_format)
+        except LLMCallError as exc:
+            self.readiness.record_failure(exc)
+            raise
+        self.readiness.record_success()
+        return text
 
     def _build_request(
         self,

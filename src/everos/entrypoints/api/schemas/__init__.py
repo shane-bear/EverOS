@@ -22,6 +22,7 @@ from .envelope import SuccessEnvelope as SuccessEnvelope
 from .health import CascadeHealthBlock as CascadeHealthBlock
 from .health import HealthCapabilities as HealthCapabilities
 from .health import HealthResponse as HealthResponse
+from .health import LLMReadinessBlock as LLMReadinessBlock
 from .health import MemorizeQueueHealthBlock as MemorizeQueueHealthBlock
 from .ids import AppScopeId as AppScopeId
 from .ids import PathSafeId as PathSafeId
@@ -92,6 +93,7 @@ __all__ = [
     "HealthResponse",
     "KnowledgeSearchRequest",
     "KnowledgeSearchResponse",
+    "LLMReadinessBlock",
     "MemorizeAddRequest",
     "MemorizeFlushRequest",
     "MemorizeQueueHealthBlock",

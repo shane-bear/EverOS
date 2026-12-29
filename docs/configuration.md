@@ -160,6 +160,14 @@ Zilliz Cloud endpoint; a Milvus Lite filesystem path is rejected.
 
 ### `[llm]`
 
+For coding-agent memory on [OpenCode Go](https://opencode.ai/docs/go/), set
+`EVEROS_LLM__BASE_URL=https://opencode.ai/inference/go/openai/v1`,
+`EVEROS_LLM__MODEL=deepseek-v4.1-flash` and supply the workspace API key via
+`EVEROS_LLM__API_KEY`. Only this endpoint receives EverOS's Go session header.
+It groups extraction and background work by app, project and conversation.
+Independent jobs without a session use the event ID; standalone operations
+use the request ID. Do not set one global session header for the service.
+
 | Field | Type | Default | Required | Description |
 |---|---|---|---|---|
 | `model` | string | `"gpt-4.1-mini"` | No | LLM model identifier. |
@@ -357,14 +365,6 @@ Episodes are folded one owner at a time. A run folds the episode that triggered 
 | Field | Type | Default | Required | Description |
 |---|---|---|---|---|
 | `max_episodes_per_call` | int | `10` | No | Most episodes one extraction call folds, the triggering one included; `1` folds each alone. |
-
-For coding-agent memory on [OpenCode Go](https://opencode.ai/docs/go/), set
-`EVEROS_LLM__BASE_URL=https://opencode.ai/inference/go/openai/v1`,
-`EVEROS_LLM__MODEL=deepseek-v4.1-flash` and supply the workspace API key via
-`EVEROS_LLM__API_KEY`. Only this endpoint receives EverOS's Go session header.
-It groups extraction and background work by app, project and conversation.
-Independent jobs without a session use the event ID; standalone operations
-use the request ID. Do not set one global session header for the service.
 
 ### `[multimodal]`
 

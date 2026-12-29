@@ -1,16 +1,16 @@
-"""Real memory routes map exhausted EverAlgo LLM failures to safe HTTP 503."""
+"""Real memory routes and service map upstream LLM failures to a safe 503."""
 
 from __future__ import annotations
 
-import importlib
+from unittest.mock import AsyncMock
 
 import pytest
-from everalgo.llm import LLMError
+from everalgo.llm import LLMOutputError
 from httpx import ASGITransport, AsyncClient
 
+from everos.component.llm import LLMCallError
 from everos.entrypoints.api.app import create_app
-
-_memorize_routes = importlib.import_module("everos.entrypoints.api.routes.memorize")
+from tests.fakes import make_application, make_memory_service, make_stores
 
 
 @pytest.mark.parametrize(
@@ -38,24 +38,31 @@ _memorize_routes = importlib.import_module("everos.entrypoints.api.routes.memori
         ),
     ],
 )
-async def test_memory_route_returns_dedicated_retryable_error(
-    monkeypatch: pytest.MonkeyPatch,
-    path: str,
-    payload: dict,
+@pytest.mark.parametrize(
+    "failure",
+    [
+        LLMCallError("provider detail: unauthorized", reason="transport"),
+        LLMCallError("provider detail: truncated", reason="cut_short"),
+        LLMOutputError("provider detail: invalid boundary"),
+    ],
+)
+async def test_memory_route_returns_safe_external_service_error(
+    path: str, payload: dict, failure: Exception
 ) -> None:
-    async def _fail(*args, **kwargs):
-        raise LLMError("provider detail must remain server-side")
-
-    monkeypatch.setattr(_memorize_routes, "memorize", _fail)
-    app = create_app()
+    inbox = AsyncMock()
+    inbox.count_pending.return_value = 0
+    boundary = AsyncMock()
+    boundary.detect.side_effect = failure
+    memory = make_memory_service(
+        stores=make_stores(memorize_inbox=inbox), boundary=boundary
+    )
+    app = create_app(application=make_application(memory=memory))
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(path, json=payload)
 
     assert response.status_code == 503
     body = response.json()
-    assert body["error"]["code"] == "UPSTREAM_LLM_UNAVAILABLE"
-    assert body["error"]["message"] == (
-        "Upstream LLM request failed; retry may succeed."
-    )
-    assert "provider detail" not in str(body)
+    assert body["error"]["code"] == "EXTERNAL_SERVICE_UNAVAILABLE"
+    assert body["error"]["message"] == "Upstream LLM request failed."
+    assert "provider detail" not in response.text

@@ -36,6 +36,7 @@ from everalgo.llm import LLMOutputError
 from everalgo.types import ChatMessage, ConversationItem, MemCell
 
 from everos.config import BoundaryDetectionSettings
+from everos.core.errors import LLMServiceError
 from everos.core.observability.logging import get_logger
 from everos.core.observability.tracing import memory_span
 from everos.core.utils.datetime import from_timestamp
@@ -64,6 +65,12 @@ _RAW_TYPE_BY_MODE: dict[Mode, str] = {
     "chat": "Conversation",
     "agent": "AgentTrajectory",
 }
+
+_REPAIR = (
+    "The previous boundary response was invalid. Do not repeat or quote the "
+    "conversation. Return only the JSON object required by the output contract, "
+    "without markdown fences or explanations."
+)
 
 
 class BoundaryOutcome(NamedTuple):
@@ -203,7 +210,8 @@ class BoundaryDetection:
                 retried.
             SessionBufferQuarantinedError: This failure reached the limit and
                 the buffer was set aside.
-            TimeoutError: A model attempt ran past ``attempt_timeout``.
+            LLMServiceError: The provider failed or a model attempt ran past
+                ``attempt_timeout``.
         """
         session = _session_of(ingested)
         fresh = filter_for_mode(ingested.messages, mode)
@@ -331,23 +339,22 @@ class BoundaryDetection:
     ) -> Segmentation:
         """One bounded-retry batch call; each attempt has its own deadline."""
         items = [to_conversation_item(m) for m in merged]
-        custom_instructions = self._instructions.load("boundary_detection")
 
-        async def attempt() -> Cuts:
-            async with asyncio.timeout(self._attempt_timeout):
-                return await self._detector.adetect_batch(
-                    items,
-                    is_final=is_final,
-                    custom_instructions=custom_instructions,
-                    tz=self._tz,
-                    hard_token_limit=self._settings.hard_token_limit,
-                    hard_message_limit=self._settings.hard_msg_limit,
-                )
+        def detect(instructions: str | None) -> Awaitable[Cuts]:
+            return self._detector.adetect_batch(
+                items,
+                is_final=is_final,
+                custom_instructions=instructions,
+                tz=self._tz,
+                hard_token_limit=self._settings.hard_token_limit,
+                hard_message_limit=self._settings.hard_msg_limit,
+            )
 
-        # A generation span, so the call's token usage is costed (a span-typed
-        # observation's usage is dropped).
-        with memory_span("everos.memcell.boundary", observation_type="generation"):
-            cuts = await retry_llm_output(attempt, operator="boundary", mode=mode)
+        cuts = await self._judge(
+            detect,
+            mode=mode,
+            instructions=self._instructions.load("boundary_detection"),
+        )
         return apply_cuts(merged, items, cuts)
 
     async def _segment_step(
@@ -401,14 +408,37 @@ class BoundaryDetection:
     ) -> Cuts:
         """One bounded-retry step call; each attempt has its own deadline."""
 
-        async def attempt() -> Cuts:
-            async with asyncio.timeout(self._attempt_timeout):
-                return await self._detector.adetect_step(
-                    items, custom_instructions=custom_instructions, tz=self._tz
-                )
+        return await self._judge(
+            lambda instructions: self._detector.adetect_step(
+                items, custom_instructions=instructions, tz=self._tz
+            ),
+            mode=mode,
+            instructions=custom_instructions,
+        )
+
+    async def _judge(
+        self,
+        detect: Callable[[str | None], Awaitable[Cuts]],
+        *,
+        mode: Mode,
+        instructions: str | None,
+    ) -> Cuts:
+        """Repair only this window's instructions, never echoing the bad reply."""
+
+        async def attempt(prompt: str | None = instructions) -> Cuts:
+            try:
+                async with asyncio.timeout(self._attempt_timeout):
+                    return await detect(prompt)
+            except TimeoutError as exc:
+                raise LLMServiceError("Boundary detection timed out") from exc
+
+        def repair() -> Awaitable[Cuts]:
+            return attempt(f"{instructions}\n\n{_REPAIR}" if instructions else _REPAIR)
 
         with memory_span("everos.memcell.boundary", observation_type="generation"):
-            return await retry_llm_output(attempt, operator="boundary", mode=mode)
+            return await retry_llm_output(
+                attempt, operator="boundary", mode=mode, repair=repair
+            )
 
     async def _commit_cells(
         self,

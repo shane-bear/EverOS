@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from everos.core.context.conversation import conversation_identity, conversation_scope
+from everos.core.context import conversation_identity, conversation_scope
 from everos.infra.ome._dispatch.runner import Runner
 from everos.infra.ome._dispatch.strategy import StrategyMeta
 from everos.infra.ome._stores.run_record import RunRecordStore
@@ -39,22 +39,22 @@ async def test_background_session_overrides_scheduling_context(setup) -> None:
         session_id: str = "source"
         project_id: str = "studio"
 
-    @offline_strategy(name="capture", trigger=Immediate(on=[_E, Scoped]), emits=[])
-    async def capture(event: BaseEvent, ctx: StrategyContext) -> None:
+    @ome_strategy(name="capture", trigger=Immediate(on=[_E, Scoped]), emits=[])
+    async def capture(event: Event, deps: MemoryDeps) -> list[Event]:
         seen.append(conversation_identity())
+        return []
 
     runner = Runner(
         run_record_store=rec_store,
         engine_sem=sem,
         emit_hook=_no_emit,
         config=config,
-        engine=MagicMock(),
     )
     with conversation_scope("unrelated", None, None):
         parent = conversation_identity()
-        await runner.run(capture.meta, Scoped(), run_id="r1", max_retries_snapshot=0)
+        await runner.run(capture, Scoped(), run_id="r1", max_retries_snapshot=0)
         await runner.run(
-            capture.meta, _E(event_id="job"), run_id="r2", max_retries_snapshot=0
+            capture, _E(event_id="job"), run_id="r2", max_retries_snapshot=0
         )
         assert conversation_identity() == parent
     assert seen == [("memory", "default", "studio", "source"), ("event", "job")]

@@ -98,6 +98,14 @@ _ERROR_RULES: Mapping[type[Exception], _Rule] = {
     errors.ConflictError: _Rule(409, ErrorCode.CONFLICT),
     errors.ExtractionEmptyError: _Rule(422, ErrorCode.EXTRACTION_EMPTY),
     errors.InvalidInputError: _Rule(422, ErrorCode.INVALID_INPUT),
+    # SDK failures may include provider response bodies and request details.
+    errors.LLMServiceError: _Rule(
+        503,
+        ErrorCode.EXTERNAL_SERVICE_UNAVAILABLE,
+        message="Upstream LLM request failed.",
+        log=("warning", "llm_service_error"),
+        log_fields=lambda exc: {"exception_type": type(exc).__name__},
+    ),
     # Transient, retryable.
     errors.InfrastructureError: _Rule(
         503,

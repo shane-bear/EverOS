@@ -13,12 +13,14 @@ import json
 from datetime import timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 import structlog
 from everalgo.llm import LLMOutputError
 from everalgo.testing import FakeLLMClient
 from everalgo.types import ChatMessage, MemCell
 
+from everos.component.llm import LLMCallError, OpenAIProvider
 from everos.memory import IngestResult
 from everos.memory.episode_summary import placeholder_summary
 from everos.memory.events import EpisodeCopy, EpisodeExtracted
@@ -249,6 +251,105 @@ async def test_a_copy_whose_write_was_skipped_is_not_listed() -> None:
     (event,) = [e for e in outcome.events if isinstance(e, EpisodeExtracted)]
     assert [c.owner_id for c in event.copies] == ["u1"]
     assert outcome.md_paths == [_REF.md_path]
+
+
+def _episode_completion(content: str, *, finish_reason: str = "stop") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": finish_reason,
+                }
+            ],
+        },
+    )
+
+
+def _provider_pipeline(
+    client: httpx.AsyncClient, episodes: InMemoryEpisodeStore
+) -> UserMemoryPipeline:
+    return UserMemoryPipeline(
+        episode_store=episodes,
+        memcell_store=_alive_memcells(),
+        instructions=bundled_instructions(),
+        language_llm=user_track_llm(),
+        episode_llm=OpenAIProvider(
+            model="test",
+            api_key="test",
+            base_url="https://test.invalid/v1",
+            http_client=client,
+            max_retries=1,
+            invalid_reply_retries=1,
+            truncated_reply_retries=1,
+        ),
+    )
+
+
+async def test_episode_timeout_recovers_before_a_single_write() -> None:
+    """Exercise SDK retries under the real episode operator, before fan-out."""
+    episodes = InMemoryEpisodeStore()
+    requests: list[bytes] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("upstream timed out", request=request)
+        return _episode_completion(user_track_script("episode"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        outcome = await _provider_pipeline(client, episodes).run_cell(
+            _INGESTED, _prepared("u1")
+        )
+
+    first, retry = requests
+    assert first == retry
+    (written,) = episodes.records
+    (event,) = outcome.events
+    assert event.episode_text == written.item.episode == _EPISODE["content"]
+    assert outcome.md_paths == [written.ref.md_path]
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason", "attempts"),
+    [
+        (httpx.Response(401, json={"error": {"message": "bad key"}}), "transport", 1),
+        (
+            httpx.Response(503, json={"error": {}}, headers={"retry-after-ms": "1"}),
+            "transport",
+            2,
+        ),
+        (_episode_completion("not JSON"), "invalid_reply", 2),
+        (_episode_completion('{"title":', finish_reason="length"), "cut_short", 2),
+    ],
+)
+async def test_episode_does_not_restart_provider_budgets_or_write_on_failure(
+    failure: httpx.Response, reason: str, attempts: int
+) -> None:
+    episodes = InMemoryEpisodeStore()
+    sent = 0
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        return httpx.Response(
+            failure.status_code, content=failure.content, headers=failure.headers
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        pipeline = _provider_pipeline(client, episodes)
+        with pytest.raises(LLMCallError) as caught:
+            await pipeline.run_cell(_INGESTED, _prepared("u1"))
+
+    assert caught.value.reason == reason
+    assert sent == attempts
+    assert not episodes.records
 
 
 async def test_a_blank_episode_is_tried_again_then_fails_the_cell() -> None:

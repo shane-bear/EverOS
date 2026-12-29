@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Studio fork
+
+- Merge upstream 1.8.0, including the multi-project index fix and one-time
+  reconciliation. Keep OpenCode Go sessions bound to each conversation for
+  extraction and background work. `/health` reports `llm_readiness` for
+  the episode provider without a synthetic call.
+- Use the upstream `EXTERNAL_SERVICE_UNAVAILABLE` code for HTTP 503 instead
+  of `UPSTREAM_LLM_UNAVAILABLE`. Deployments that replace prompts must move
+  their requirements to `config/custom_instructions/` before upgrading.
+
 ## [1.8.0] - 2026-11-25
 
 EverOS 1.8.0 closes the API to other sites' browser pages and makes searching

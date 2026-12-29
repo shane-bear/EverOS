@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from uuid import uuid4
 
 from everos.core.concurrency import ConcurrencySlot
+from everos.core.context import conversation_scope
 from everos.core.observability.logging import bound_log_context, get_logger
 from everos.core.observability.tracing import memory_span, use_traceparent
 from everos.core.utils.datetime import get_utc_now
@@ -182,6 +183,12 @@ class Runner:
                     with (
                         self._gate.bind(event) if self._gate else nullcontext(),
                         use_traceparent(traceparent),
+                        conversation_scope(
+                            getattr(event, "session_id", None),
+                            getattr(event, "app_id", None),
+                            getattr(event, "project_id", None),
+                            event_id=event.event_id,
+                        ),
                         memory_span(
                             f"everos.ome.{meta.name}",
                             observation_type="agent",

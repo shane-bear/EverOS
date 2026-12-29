@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from everalgo.llm import LLMOutputError
 
-from everos.core.context import resolve_request_id
+from everos.core.context import conversation_scope, resolve_request_id
 from everos.core.errors import LLMServiceError
 from everos.core.locks import LOCKS, session_key
 from everos.core.observability.logging import get_logger
@@ -158,16 +158,21 @@ class Memorizer:
             if defer_extraction
             else "everos.memory.add"
         )
-        with memory_span(
-            span_name,
-            observation_type="span",
-            session_id=session_id,
-            metadata={
-                "mode": mode,
-                "is_final": is_final,
-                "defer_extraction": defer_extraction,
-                "request_id": resolve_request_id(),
-            },
+        with (
+            conversation_scope(
+                session_id, payload.get("app_id"), payload.get("project_id")
+            ),
+            memory_span(
+                span_name,
+                observation_type="span",
+                session_id=session_id,
+                metadata={
+                    "mode": mode,
+                    "is_final": is_final,
+                    "defer_extraction": defer_extraction,
+                    "request_id": resolve_request_id(),
+                },
+            ),
         ):
             # Buffers and memcells are scoped by app / project, so two sessions
             # that merely share a session_id across projects must not wait on
@@ -254,7 +259,13 @@ class Memorizer:
                 status=_merge_status(buffered.status, "skipped"),
             )
 
-        boundary = await self._boundary.detect(ingested, mode=mode, is_final=is_final)
+        try:
+            boundary = await self._boundary.detect(
+                ingested, mode=mode, is_final=is_final
+            )
+        except LLMOutputError as exc:
+            # The boundary already accounted for this call towards quarantine.
+            raise LLMServiceError("No usable boundary reply") from exc
         record_construction(
             "boundary",
             app_id=ingested.app_id,

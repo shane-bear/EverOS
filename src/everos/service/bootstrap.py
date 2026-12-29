@@ -55,7 +55,9 @@ from everos.component.llm import (
     LLMCaseJudge,
     LLMClientConfig,
     LLMNotConfiguredError,
+    LLMReadiness,
     LLMTaskResolution,
+    OpenAIProvider,
     build_llm_provider,
     build_llm_task_providers,
     llm_client_config,
@@ -202,6 +204,7 @@ class Application:
     _admin: CascadeAdmin = dataclasses.field(repr=False)
     _engine: OfflineEngine = dataclasses.field(repr=False)
     _root_lock: OmeLock = dataclasses.field(repr=False)
+    llm_readiness: LLMReadiness = dataclasses.field(default_factory=LLMReadiness)
     _memtrace_tracker: MemTraceTracker | None = dataclasses.field(
         default=None, repr=False
     )
@@ -500,6 +503,13 @@ def build_application(
         _admin=admin,
         _engine=engine,
         _root_lock=ome_lock,
+        # Only the client used for episode extraction represents the primary
+        # model. A separate decider or language model must not mask an outage.
+        llm_readiness=(
+            providers.llms.episode.readiness
+            if isinstance(providers.llms.episode, OpenAIProvider)
+            else LLMReadiness()
+        ),
     )
 
 
