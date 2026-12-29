@@ -364,7 +364,12 @@ class Memorizer:
 
 def _prepared_cells(boundary: BoundaryOutcome) -> list[PreparedCell]:
     return [
-        PreparedCell(cell=cell, memcell_id=memcell_id, sender_ids=senders)
+        PreparedCell(
+            cell=cell,
+            memcell_id=memcell_id,
+            sender_ids=senders,
+            inferred_name_ids=boundary.inferred_name_ids,
+        )
         for cell, memcell_id, senders in zip(
             boundary.cells,
             boundary.memcell_ids,

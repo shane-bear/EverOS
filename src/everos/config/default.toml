@@ -258,6 +258,10 @@ hard_msg_limit = 500
 # A single service process serves one mode at a time; switching mode
 # requires a restart. Override via EVEROS_MEMORIZE__MODE.
 mode = "agent"
+# Also extract episodes from cells without a user when at least two
+# assistants speak (distinct sender ids or stable names under one id).
+# Applies in both modes. Override via EVEROS_MEMORIZE__INTER_AGENT_EPISODES.
+inter_agent_episodes = false
 # Maximum wall-clock for one add() / flush() invocation while holding the
 # per-session lock. On timeout the outer asyncio.timeout cancels the call
 # and the lock auto-releases so subsequent concurrent /add on the same

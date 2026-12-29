@@ -31,6 +31,18 @@ def test_load_settings_defaults_from_shipped_toml() -> None:
     assert s.sqlite.busy_timeout_ms == 5000
     assert s.api.host == "127.0.0.1"
     assert s.api.port == 8000
+    assert s.memorize.inter_agent_episodes is False
+
+
+def test_inter_agent_episodes_toml_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "everos.toml").write_text(
+        "[memorize]\ninter_agent_episodes = true\n", encoding="utf-8"
+    )
+    assert Settings(_everos_root=tmp_path).memorize.inter_agent_episodes is True
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "false")
+    assert Settings(_everos_root=tmp_path).memorize.inter_agent_episodes is False
 
 
 def test_everos_toml_overrides_defaults(tmp_path: Path) -> None:

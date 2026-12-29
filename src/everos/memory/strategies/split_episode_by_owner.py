@@ -1,12 +1,12 @@
 """split_episode_by_owner strategy — one event per owner's copy of an episode.
 
 :class:`EpisodeExtracted` is per memcell: one extraction, copied to every
-user sender. Work that reads and rewrites one owner's state (the profile)
+eligible owner. Work that reads and rewrites one owner's state (the profile)
 needs one run per owner instead, so each owner is serialised on its own lock
 and retried on its own. This strategy is that split and nothing else: no
 model call, no storage access.
 
-Pipeline episodes only: Reflection's merged episodes are not profiled. A
+Only user conversations: neither inter-agent nor merged episodes are profiled. A
 run replayed after a crash re-emits every copy; the profile accepts that
 rare repeat like any other at-least-once delivery.
 """
@@ -41,6 +41,8 @@ SPLIT_EPISODE_BY_OWNER_SPEC = StrategySpec(
     fn=split_episode_by_owner,
     trigger=Immediate(on=[EpisodeExtracted]),
     emits=frozenset({EpisodeExtractedForOwner}),
-    applies_to=lambda event, _deps: event.source == "pipeline",
+    applies_to=lambda event, _deps: (
+        event.source == "pipeline" and not event.inter_agent
+    ),
     max_retries=2,
 )

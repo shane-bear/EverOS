@@ -51,8 +51,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
+from itertools import islice
 from typing import Literal
 
+from everalgo.types import ChatMessage
 from everalgo.types import Profile as AlgoProfile
 from everalgo.user_memory import ProfileExtractor
 from everalgo.utils import InvalidInputError as AlgoInvalidInputError
@@ -144,30 +146,46 @@ async def _waiting_episodes(
         return []
     after_ts = existing.timestamp if existing is not None else 0
     rows = await deps.indexes.episode.list_after(scope, after_ts, parent_type="memcell")
-    candidates = [
+    candidates = (
         row.ref.entry_id
         for row in rows
         if row.ref.entry_id != event.episode_entry_id
         and not deps.profile_batcher.is_marked(scope, row.ref.entry_id)
-    ][:room]
-    return await _read_episodes(scope, candidates, deps)
+    )
+    # An agent-only or deleted source must not take a user's slot. Bound
+    # concurrent source reads by the number of slots still open.
+    waiting: list[tuple[str, Episode]] = []
+    while batch := list(islice(candidates, room - len(waiting))):
+        waiting.extend(await _read_episodes(scope, batch, deps))
+    return waiting
 
 
 async def _read_episodes(
     scope: Scope, entry_ids: Collection[str], deps: MemoryDeps
 ) -> list[tuple[str, Episode]]:
-    """``(entry_id, episode)`` of ``entry_ids`` still in md with their memcell."""
+    """Read live user episodes, including those picked up by another run.
+
+    Inter-agent episodes do not start profile runs, but an owner's index
+    can still return them among the waiting episodes of a user conversation.
+    """
     if not entry_ids:
         return []
     stored = await deps.stores.episode.read_many(scope, entry_ids)
-    alive = await asyncio.gather(
-        *(_memcell_exists(s.item.parent_id, deps) for s in stored)
+    eligible = await asyncio.gather(
+        *(_has_user_source(s.item.parent_id, deps) for s in stored)
     )
-    return [(s.ref.entry_id, s.item) for s, ok in zip(stored, alive, strict=True) if ok]
+    return [
+        (s.ref.entry_id, s.item) for s, ok in zip(stored, eligible, strict=True) if ok
+    ]
 
 
-async def _memcell_exists(memcell_id: str, deps: MemoryDeps) -> bool:
-    return bool(await deps.stores.memcell.find_by_ids([memcell_id]))
+async def _has_user_source(memcell_id: str, deps: MemoryDeps) -> bool:
+    cells = await deps.stores.memcell.find_by_ids([memcell_id])
+    return any(
+        isinstance(item, ChatMessage) and item.role == "user"
+        for cell in cells
+        for item in cell.items
+    )
 
 
 async def _extract(

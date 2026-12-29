@@ -42,6 +42,7 @@ from everos.core.observability.tracing import memory_span
 from everos.core.utils.datetime import from_timestamp
 from everos.memory.custom_instructions import CustomInstructions
 from everos.memory.extract.llm_retry import retry_llm_output
+from everos.memory.extract.participants import inter_agent_senders
 from everos.memory.extract.trace import record_construction
 from everos.memory.models import CanonicalMessage, IngestResult, MemcellRecord
 from everos.memory.ports import SessionBufferStore, SessionKey
@@ -85,6 +86,8 @@ class BoundaryOutcome(NamedTuple):
             messages wait in the buffer, ``skipped`` when there was nothing
             to do or no model to ask.
         message_count: Fresh rows this call contributed (after the mode filter).
+        inferred_name_ids: Message IDs with inherited display labels. The algo
+            chat type has no field for their provenance.
     """
 
     cells: list[MemCell]
@@ -94,6 +97,7 @@ class BoundaryOutcome(NamedTuple):
     status: Status
     message_count: int
     detection: dict[str, Any] | None = None
+    inferred_name_ids: frozenset[str] = frozenset()
 
 
 class BoundaryOperator(Protocol):
@@ -141,6 +145,8 @@ class BoundaryDetection:
         attempt_timeout: Seconds one model attempt may take; ``None`` for no
             bound. It runs before any write, so a timeout changes nothing.
         tz: The zone message times are shown to the model in.
+        inter_agent_episodes: Also segment a conversation between assistants
+            before flush, without waiting for a user message.
         finished: Of the memcell ids given, the ones that get their episode
             without a resend (service ``FinishedMemcells``). ``None`` takes
             every memcell as finished.
@@ -153,6 +159,7 @@ class BoundaryDetection:
         instructions: CustomInstructions,
         session_buffer: SessionBufferStore,
         settings: BoundaryDetectionSettings,
+        inter_agent_episodes: bool = False,
         attempt_timeout: float | None = None,
         tz: tzinfo = UTC,
         finished: Callable[[Collection[str]], Awaitable[Collection[str]]] | None = None,
@@ -162,6 +169,7 @@ class BoundaryDetection:
         self._instructions = instructions
         self._session_buffer = session_buffer
         self._settings = settings
+        self._inter_agent_episodes = inter_agent_episodes
         self._attempt_timeout = attempt_timeout
         self._tz = tz
         self._quarantine = SessionQuarantine(session_buffer)
@@ -235,8 +243,12 @@ class BoundaryDetection:
         }
         if not merged:
             return _empty_outcome("accumulated", message_count=0, detection=detection)
-        if not is_final and not any(m.role == "user" for m in merged):
-            # Episode extraction needs a user message; wait for one.
+        if (
+            not is_final
+            and not any(m.role == "user" for m in merged)
+            and not (self._inter_agent_episodes and inter_agent_senders(merged))
+        ):
+            # Wait for a user, a second agent when enabled, or a flush.
             await self._keep_buffered(session, merged)
             return _empty_outcome(
                 "accumulated", message_count=len(fresh), detection=detection
@@ -255,7 +267,16 @@ class BoundaryDetection:
                 "accumulated", message_count=len(fresh), detection=detection
             )
         return await self._commit_cells(
-            session, result, mode=mode, message_count=len(fresh), detection=detection
+            session,
+            result,
+            mode=mode,
+            message_count=len(fresh),
+            detection=detection,
+            inferred_name_ids=frozenset(
+                m.message_id
+                for m in merged
+                if m.sender_name and not m.sender_name_explicit
+            ),
         )
 
     async def _not_yet_cut(
@@ -447,6 +468,7 @@ class BoundaryDetection:
         *,
         mode: Mode,
         message_count: int,
+        inferred_name_ids: frozenset[str],
         detection: dict[str, Any] | None = None,
     ) -> BoundaryOutcome:
         """Record one memcell row per cell and keep only the tail buffered,
@@ -481,6 +503,7 @@ class BoundaryDetection:
             status="extracted",
             message_count=message_count,
             detection=detection,
+            inferred_name_ids=inferred_name_ids,
         )
 
     async def _keep_buffered(

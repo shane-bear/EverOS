@@ -39,6 +39,8 @@ class UnprocessedBuffer(BaseTable, table=True):
     track: str = Field(index=True)
     sender_id: str
     sender_name: str | None = None
+    # NULL on pre-upgrade rows: a resolved name alone is not speaker evidence.
+    sender_name_explicit: bool | None = None
     role: str
     timestamp: UtcDatetime = Field(sa_type=UtcDateTimeColumn)
     # JSON-serialised raw ContentItem list (mirrors src_old

@@ -389,6 +389,41 @@ async def test_an_unfoldable_index_row_is_left_out(missing: dict[str, object]) -
     assert not deps.profile_batcher.is_marked(_scope(), "ep_x")
 
 
+async def test_agent_dialogue_neither_joins_nor_uses_a_profile_batch_slot() -> None:
+    deps = make_deps(profile_batcher=ProfileBatcher(2))
+    scope = _scope()
+    _seed_indexed(deps, scope, "ep_own", timestamp=_TS)
+    _seed_indexed(deps, scope, "ep_agents", timestamp=_TS + 1)
+    _seed_indexed(deps, scope, "ep_next", timestamp=_TS + 2)
+    _seed_indexed(deps, scope, "ep_later", timestamp=_TS + 3)
+    items = [
+        ChatMessage(
+            id=name,
+            role="assistant",
+            sender_id=scope.owner_id,
+            sender_name=name,
+            content="Check the build.",
+            timestamp=_TS + 1,
+        )
+        for name in ("agent-a", "agent-b")
+    ]
+    deps.stores.memcell.seed("mc_ep_agents", MemCell(items=items, timestamp=_TS + 1))
+
+    with _extractor(return_value=_algo_profile(timestamp=_TS + 2)) as extract:
+        await extract_user_profile(_own_event("ep_own"), deps)
+        assert deps.profile_batcher.is_marked(scope, "ep_next")
+        assert not deps.profile_batcher.is_marked(scope, "ep_agents")
+        assert not deps.profile_batcher.is_marked(scope, "ep_later")
+        await extract_user_profile(_own_event("ep_next"), deps)
+        # Also cover a replay that lacks the original episode event's flag.
+        await extract_user_profile(_own_event("ep_agents"), deps)
+
+    extract.assert_awaited_once()
+    first, second = _passed(extract)
+    assert "ep_own" in first and "ep_next" in second
+    assert deps.stores.profile.profiles[scope].timestamp == _TS + 2
+
+
 async def test_a_waiting_episode_whose_memcell_is_gone_is_left_out() -> None:
     deps = make_deps()
     _seed(deps, _scope())
