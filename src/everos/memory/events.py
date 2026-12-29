@@ -85,15 +85,15 @@ class EpisodeCopy(BaseModel):
     owner_name: str | None = None
     """How the owner's chat lines were labelled in the source memcell -- their
     ``sender_name``, else ``owner_id`` -- so the narrative names the owner by
-    it. ``None`` where no pipeline run labelled them (Reflection's merged
-    episodes, backfill's synthesized events, a payload from before the field)."""
+    it. ``None`` for inter-agent conversations or where no pipeline run
+    labelled them (Reflection, backfill, a payload from before the field)."""
 
 
 class EpisodeExtracted(Event):
     """Fired once per memcell after its episode is written to markdown.
 
     The pipeline extracts one episode per memcell and writes a copy of it
-    into the files of every user sender; ``copies`` lists the copies actually
+    into the files of each eligible owner; ``copies`` lists the copies actually
     written (a write skipped because the memcell was deleted is not listed,
     and a cell with no written copy emits no event). The copies share the
     text, timestamp and language, so work done once per episode (atomic
@@ -120,6 +120,8 @@ class EpisodeExtracted(Event):
     app_id: str = "default"
     project_id: str = "default"
     source: str = "pipeline"
+    inter_agent: bool = False
+    """Assistant dialogue has storage owners but no user to profile."""
     reflection: ReflectionContext | None = None
     """Set on Reflection's merged episode (``source="reflection"``); carried
     through to :class:`AtomicFactsExtracted` so the step that finishes the

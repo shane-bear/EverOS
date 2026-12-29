@@ -329,6 +329,147 @@ async def test_deferred_add_persists_without_llm_then_flushes(
     assert len(_memcell_rows(tmp_path)) == 1
 
 
+@pytest.mark.parametrize(
+    ("mode", "enabled"), [("chat", False), ("chat", True), ("agent", True)]
+)
+async def test_deferred_agent_dialogue_shared_owner(
+    tmp_path: Path,
+    memorize_env: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    enabled: bool,
+) -> None:
+    """A transcript owner is not a speaker; two named agents share one copy."""
+    if enabled:
+        monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    calls: list[str] = []
+    fake = memorize_llm(calls=calls)
+    await memorize_env(mode=mode, fake_llm=fake)
+    service = _under_test["memory"]
+    sid = "shared-owner"
+    messages = [
+        {
+            **_assistant(text, 1_700_000_000_000 + i, sender="studio"),
+            "sender_name": name,
+        }
+        for i, (name, text) in enumerate(
+            [
+                ("agent-a", "Run the parser test."),
+                ("agent-b", "The parser test passed."),
+            ]
+        )
+    ]
+    await service.add(
+        {"session_id": sid, "messages": messages},
+        request_id="add",
+        async_mode=False,
+        defer_extraction=True,
+    )
+    assert _buffer_count(tmp_path) == 2
+    assert calls == []
+
+    await service.flush(session_id=sid, request_id="flush")
+
+    assert _buffer_count(tmp_path) == 0
+    (row,) = _memcell_rows(tmp_path)
+    items = json.loads(row["payload_json"])["items"]
+    assert [(m["role"], m["sender_name"]) for m in items] == [
+        ("assistant", "agent-a"),
+        ("assistant", "agent-b"),
+    ]
+    if not enabled:
+        assert _episode_paths(tmp_path) == []
+        assert "_EpisodeReply" not in calls
+        return
+    assert calls.count("_EpisodeReply") == 1
+    (path,) = _episode_paths(tmp_path)
+    assert path.parent.parent.name == "studio"
+    body = path.read_text()
+    assert "Test body" in body and row["memcell_id"] in body
+    (episode,) = [
+        c for c in fake.calls if c.response_format.__name__ == "_EpisodeReply"
+    ]
+    prompt = str(episode.messages[-1].content)
+    assert "agent-a" in prompt and "agent-b" in prompt
+
+
+async def test_nonfinal_agent_cut_and_single_agent_tail(
+    tmp_path: Path, memorize_env: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second speaker releases the buffer, not every cell in it."""
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    calls: list[str] = []
+    await memorize_env(mode="chat", fake_llm=memorize_llm([[2]], calls=calls))
+    sid = "agent-cut"
+    await memorize(
+        {
+            "session_id": sid,
+            "messages": [_assistant("Check it.", 1_700_000_000_000, sender="agent-a")],
+        }
+    )
+    assert _buffer_count(tmp_path) == 1 and not calls
+    await memorize(
+        {
+            "session_id": sid,
+            "messages": [
+                _assistant("Done.", 1_700_000_001_000, sender="agent-b"),
+                _assistant("New topic.", 1_700_000_002_000, sender="agent-c"),
+            ],
+        }
+    )
+    (first,) = _memcell_rows(tmp_path)
+    assert _buffer_count(tmp_path) == 1
+    assert calls.count("_EpisodeReply") == 1
+    await _under_test["memory"].flush(session_id=sid, request_id="flush")
+    assert len(_memcell_rows(tmp_path)) == 2
+    assert calls.count("_EpisodeReply") == 1
+    paths = _episode_paths(tmp_path)
+    assert [p.parent.parent.name for p in paths] == ["agent-a", "agent-b"]
+    assert all(first["memcell_id"] in path.read_text() for path in paths)
+
+
+async def test_tool_activity_does_not_count_as_a_second_agent(
+    tmp_path: Path, memorize_env: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVEROS_MEMORIZE__INTER_AGENT_EPISODES", "true")
+    calls: list[str] = []
+    await memorize_env(mode="agent", fake_llm=memorize_llm(calls=calls))
+    sid = "tool-activity"
+    await memorize(
+        {
+            "session_id": sid,
+            "messages": [
+                _assistant("Run the check.", 1_700_000_000_000, sender="agent-a"),
+                _msg(
+                    "assistant",
+                    "checking",
+                    sender_id="agent-b",
+                    timestamp=1_700_000_001_000,
+                    tool_calls=[
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "check", "arguments": "{}"},
+                        }
+                    ],
+                ),
+                _msg(
+                    "tool",
+                    "ok",
+                    sender_id="tool",
+                    timestamp=1_700_000_002_000,
+                    tool_call_id="c1",
+                ),
+            ],
+        }
+    )
+    assert _buffer_count(tmp_path) == 3 and not calls
+    await _under_test["memory"].flush(session_id=sid, request_id="flush")
+    assert len(_memcell_rows(tmp_path)) == 1
+    assert _episode_paths(tmp_path) == []
+    assert "_EpisodeReply" not in calls
+
+
 async def test_chat_mode_filters_tool_messages(
     tmp_path: Path, memorize_env: Callable[..., Any]
 ) -> None:

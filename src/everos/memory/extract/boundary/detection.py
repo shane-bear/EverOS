@@ -42,6 +42,7 @@ from everos.core.observability.tracing import memory_span
 from everos.core.utils.datetime import from_timestamp
 from everos.memory.custom_instructions import CustomInstructions
 from everos.memory.extract.llm_retry import retry_llm_output
+from everos.memory.extract.participants import inter_agent_senders
 from everos.memory.extract.trace import record_construction
 from everos.memory.models import CanonicalMessage, IngestResult, MemcellRecord
 from everos.memory.ports import SessionBufferStore, SessionKey
@@ -141,6 +142,8 @@ class BoundaryDetection:
         attempt_timeout: Seconds one model attempt may take; ``None`` for no
             bound. It runs before any write, so a timeout changes nothing.
         tz: The zone message times are shown to the model in.
+        inter_agent_episodes: Also segment a conversation between assistants
+            before flush, without waiting for a user message.
         finished: Of the memcell ids given, the ones that get their episode
             without a resend (service ``FinishedMemcells``). ``None`` takes
             every memcell as finished.
@@ -153,6 +156,7 @@ class BoundaryDetection:
         instructions: CustomInstructions,
         session_buffer: SessionBufferStore,
         settings: BoundaryDetectionSettings,
+        inter_agent_episodes: bool = False,
         attempt_timeout: float | None = None,
         tz: tzinfo = UTC,
         finished: Callable[[Collection[str]], Awaitable[Collection[str]]] | None = None,
@@ -162,6 +166,7 @@ class BoundaryDetection:
         self._instructions = instructions
         self._session_buffer = session_buffer
         self._settings = settings
+        self._inter_agent_episodes = inter_agent_episodes
         self._attempt_timeout = attempt_timeout
         self._tz = tz
         self._quarantine = SessionQuarantine(session_buffer)
@@ -235,8 +240,12 @@ class BoundaryDetection:
         }
         if not merged:
             return _empty_outcome("accumulated", message_count=0, detection=detection)
-        if not is_final and not any(m.role == "user" for m in merged):
-            # Episode extraction needs a user message; wait for one.
+        if (
+            not is_final
+            and not any(m.role == "user" for m in merged)
+            and not (self._inter_agent_episodes and inter_agent_senders(merged))
+        ):
+            # Wait for a user, a second agent when enabled, or a flush.
             await self._keep_buffered(session, merged)
             return _empty_outcome(
                 "accumulated", message_count=len(fresh), detection=detection

@@ -907,6 +907,9 @@ class MemorizeSettings(BaseModel):
         - ``"agent"`` -> tool rows stay in the cells (the model sees only the
           chat messages) and both user-memory + agent-memory pipelines run.
 
+    ``inter_agent_episodes`` allows a cell with no user to produce an
+    episode when at least two distinct assistants spoke. Applies in both modes.
+
     ``session_lock_timeout_seconds`` caps how long one ``add()`` / ``flush()``
     invocation can hold the per-session lock. Covers boundary LLM call +
     memcell DB writes + (synchronous portion of) pipeline dispatch. Stops
@@ -920,6 +923,7 @@ class MemorizeSettings(BaseModel):
 
     Env binding:
         EVEROS_MEMORIZE__MODE
+        EVEROS_MEMORIZE__INTER_AGENT_EPISODES
         EVEROS_MEMORIZE__SESSION_LOCK_TIMEOUT_SECONDS
         EVEROS_MEMORIZE__DELETE_WAIT_SECONDS
         EVEROS_MEMORIZE__ASYNC_QUEUE__*  (see :class:`AsyncQueueSettings`)
@@ -927,6 +931,7 @@ class MemorizeSettings(BaseModel):
     """
 
     mode: Literal["chat", "agent"] = "agent"
+    inter_agent_episodes: bool = False
     session_lock_timeout_seconds: float = Field(default=360.0, gt=0)
     delete_wait_seconds: float = Field(default=10.0, gt=0)
     async_queue: AsyncQueueSettings = AsyncQueueSettings()

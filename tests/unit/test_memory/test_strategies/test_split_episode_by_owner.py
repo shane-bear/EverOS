@@ -55,6 +55,16 @@ def test_only_pipeline_episodes_are_split(source: str, applies: bool) -> None:
     assert applies_to(_event(source), make_deps()) is applies
 
 
+def test_replayed_agent_dialogue_does_not_trigger_user_profiles() -> None:
+    event = _event().model_copy(update={"inter_agent": True})
+    restored = EpisodeExtracted.model_validate_json(event.model_dump_json())
+    applies_to = SPLIT_EPISODE_BY_OWNER_SPEC.applies_to
+    assert callable(applies_to)
+    assert not applies_to(restored, make_deps())
+    legacy = EpisodeExtracted.model_validate(event.model_dump(exclude={"inter_agent"}))
+    assert applies_to(legacy, make_deps())
+
+
 async def test_one_event_per_copy_in_order() -> None:
     episodes = InMemoryEpisodeStore()
     deps = make_deps(stores=make_stores(episode=episodes))  # every LLM refuses

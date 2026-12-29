@@ -4,9 +4,11 @@ Cells / memcell_ids / message_id-mapping / sender lists are produced by
 :mod:`everos.memory.extract.boundary` (which also writes the single
 ``memcell`` sqlite row per cell). This pipeline only handles the
 user-perspective output of one cell: Episode md, plus the
-``EpisodeExtracted`` event that announces it.
+``EpisodeExtracted`` event that announces it. User senders always take
+precedence. With ``inter_agent_episodes`` enabled, a cell without users
+can instead produce one copy per participating assistant id.
 
-Each cell costs two model calls: the language decision
+Each eligible cell costs two model calls: the language decision
 (:func:`~everos.memory.extract.language.decide_output_language`), then the
 episode (``EpisodeExtractor.aextract``), written in the decided language. The
 language stored on the episode and its event is the decided one, else the one
@@ -37,6 +39,7 @@ from everos.memory.episode_summary import placeholder_summary
 from everos.memory.events import EpisodeCopy, EpisodeExtracted
 from everos.memory.extract.language import decide_output_language
 from everos.memory.extract.llm_retry import retry_llm_output
+from everos.memory.extract.participants import inter_agent_senders
 from everos.memory.extract.pipeline.base import CellOutcome, PreparedCell
 from everos.memory.extract.trace import record_construction
 from everos.memory.models import Episode, IngestResult
@@ -59,6 +62,7 @@ class UserMemoryPipeline:
         instructions: Custom instructions for the episode operator.
         language_llm: LLM for the language decision.
         episode_llm: LLM for the episode extraction.
+        inter_agent_episodes: Include conversations between assistants.
         tz: The zone message times are shown to the model in.
     """
 
@@ -70,6 +74,7 @@ class UserMemoryPipeline:
         *,
         language_llm: LLMClient,
         episode_llm: LLMClient,
+        inter_agent_episodes: bool = False,
         tz: tzinfo = UTC,
     ) -> None:
         self._language_detector = LanguageDetector(llm=language_llm)
@@ -77,12 +82,13 @@ class UserMemoryPipeline:
         self._episode_store = episode_store
         self._memcell_store = memcell_store
         self._instructions = instructions
+        self._inter_agent_episodes = inter_agent_episodes
         self._tz = tz
 
     async def run_cell(
         self, ingested: IngestResult, prepared: PreparedCell
     ) -> CellOutcome:
-        """Extract the cell's Episode, write one copy per user sender.
+        """Extract the cell's Episode, write one copy per eligible owner.
 
         The returned events are one ``EpisodeExtracted`` listing every copy
         written (none when no copy was).
@@ -90,32 +96,42 @@ class UserMemoryPipeline:
         cell, memcell_id = prepared.cell, prepared.memcell_id
         events: list[Event] = []
         md_paths: list[str] = []
-        user_senders = _unique_user_senders(cell)
-        if user_senders:
+        owners = _unique_user_senders(cell)
+        inter_agent = not owners and self._inter_agent_episodes
+        if inter_agent:
+            owners = inter_agent_senders(cell.items)
+        if owners:
             record_construction(
                 "extraction_attempt",
                 app_id=ingested.app_id,
                 project_id=ingested.project_id,
                 session_id=ingested.session_id,
                 memcell_id=memcell_id,
-                owners=user_senders,
+                owners=owners,
             )
             decided = await decide_output_language(
                 self._language_detector, cell, memcell_id=memcell_id
             )
-            algo_ep = await self._extract_episode(ingested, prepared, decided)
+            algo_ep = await self._extract_episode(
+                ingested, prepared, decided, inter_agent=inter_agent
+            )
             record_construction(
                 "extraction_result",
                 app_id=ingested.app_id,
                 project_id=ingested.project_id,
                 session_id=ingested.session_id,
                 memcell_id=memcell_id,
-                owners=user_senders,
+                owners=owners,
                 content=algo_ep.episode,
             )
             language = _stored_language(decided, algo_ep.episode)
             written = await self._write_copies(
-                ingested, prepared, algo_ep, senders=user_senders, language=language
+                ingested,
+                prepared,
+                algo_ep,
+                senders=owners,
+                language=language,
+                inter_agent=inter_agent,
             )
             md_paths = [md_path for _, md_path in written]
             if written:
@@ -129,6 +145,7 @@ class UserMemoryPipeline:
                         app_id=ingested.app_id,
                         project_id=ingested.project_id,
                         source="pipeline",
+                        inter_agent=inter_agent,
                         language=language,
                     )
                 )
@@ -150,8 +167,10 @@ class UserMemoryPipeline:
         ingested: IngestResult,
         prepared: PreparedCell,
         language: OutputLanguage | None,
+        *,
+        inter_agent: bool,
     ) -> AlgoEpisode:
-        """One whole-cell episode, shared by every user sender of the cell.
+        """One whole-cell episode, shared by every owner of the cell.
 
         ``sender_id=None`` binds the episode to no user; the fan-out to one
         copy per sender happens in markdown only, so a cell costs one episode
@@ -160,6 +179,17 @@ class UserMemoryPipeline:
         """
         extractor = self._ep_ext
         custom_instructions = self._instructions.load("episode_extract")
+        if inter_agent:
+            attribution = (
+                "Only AI agents spoke in this conversation. Attribute their "
+                "statements to the agents, not to a human user. Do not infer "
+                "human approval or preferences."
+            )
+            custom_instructions = (
+                f"{custom_instructions}\n\n{attribution}"
+                if custom_instructions
+                else attribution
+            )
 
         async def attempt() -> AlgoEpisode:
             return await extractor.aextract(
@@ -195,6 +225,7 @@ class UserMemoryPipeline:
         *,
         senders: list[str],
         language: str | None,
+        inter_agent: bool,
     ) -> list[tuple[EpisodeCopy, str]]:
         """Write one copy of the episode per sender; each written one, with its path.
 
@@ -220,7 +251,10 @@ class UserMemoryPipeline:
             episode_copy = EpisodeCopy(
                 owner_id=sender_id,
                 entry_id=ref.entry_id,
-                owner_name=_sender_label(prepared.cell, sender_id),
+                # A storage ID shared by agents has no single speaker label.
+                owner_name=None
+                if inter_agent
+                else _sender_label(prepared.cell, sender_id),
             )
             written.append((episode_copy, ref.md_path))
         return written

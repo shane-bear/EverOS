@@ -68,6 +68,7 @@ def _pipeline(
     episode_store: object | None = None,
     *,
     memcell_exists: bool = True,
+    inter_agent_episodes: bool = False,
 ) -> UserMemoryPipeline:
     if episode_store is None:
         episode_store = MagicMock()
@@ -81,6 +82,7 @@ def _pipeline(
         instructions=bundled_instructions(),
         language_llm=llm,  # type: ignore[arg-type]  # FakeLLMClient
         episode_llm=llm,  # type: ignore[arg-type]  # FakeLLMClient
+        inter_agent_episodes=inter_agent_episodes,
     )
 
 
@@ -104,6 +106,73 @@ async def test_a_cell_without_a_user_sender_emits_no_event() -> None:
     assert outcome.md_paths == []
     assert outcome.events == []
     assert llm.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("enabled", "sender", "name", "content"),
+    [
+        (False, "agent-b", "agent-b", "reply"),
+        (True, "agent-a", None, "reply"),
+        (True, "agent-a", "  ", "reply"),
+        (True, "agent-a", " agent-a ", "reply"),
+        (True, "agent-b", "agent-b", "  "),
+        (True, "  ", "agent-b", "reply"),
+    ],
+)
+async def test_agent_dialogue_requires_opt_in_and_two_speakers(
+    enabled: bool, sender: str, name: str | None, content: str
+) -> None:
+    llm = user_track_llm()
+    cell = MemCell(
+        items=[
+            _message("assistant", "agent-a").model_copy(
+                update={"sender_name": "agent-a"}
+            ),
+            _message("assistant", sender).model_copy(
+                update={"id": "second", "sender_name": name, "content": content}
+            ),
+        ],
+        timestamp=1_700_000_000_000,
+    )
+    outcome = await _pipeline(llm, inter_agent_episodes=enabled).run_cell(
+        _INGESTED, PreparedCell(cell=cell, memcell_id="mc_a")
+    )
+    assert not outcome.events and not outcome.md_paths
+    assert llm.call_count == 0
+
+
+@pytest.mark.parametrize("with_user", [False, True])
+async def test_agent_dialogue_fans_out_once_unless_a_user_spoke(
+    with_user: bool,
+) -> None:
+    llm = user_track_llm()
+    episodes = InMemoryEpisodeStore()
+    items = [
+        _message("assistant", "agent-b"),
+        _message("assistant", "agent-a"),
+        _message("assistant", "agent-b").model_copy(update={"id": "third"}),
+    ]
+    if with_user:
+        items.append(_message("user", "u1"))
+    cell = MemCell(items=items, timestamp=1_700_000_000_000)
+    outcome = await _pipeline(llm, episodes, inter_agent_episodes=True).run_cell(
+        _INGESTED, PreparedCell(cell=cell, memcell_id="mc_a")
+    )
+
+    assert _requested(llm) == ["_LanguageReply", "_EpisodeReply"]
+    (event,) = outcome.events
+    assert isinstance(event, EpisodeExtracted)
+    assert event.source == "pipeline"
+    assert event.inter_agent is not with_user
+    expected = ["u1"] if with_user else ["agent-b", "agent-a"]
+    assert [copy.owner_id for copy in event.copies] == expected
+    assert [copy.owner_name for copy in event.copies] == (
+        ["u1"] if with_user else [None, None]
+    )
+    assert [s.scope.owner_id for s in episodes.records] == expected
+    assert all(s.item.parent_id == "mc_a" for s in episodes.records)
+    (call,) = _calls_for(llm, "_EpisodeReply")
+    assert ("Only AI agents spoke" in str(call.messages[0].content)) is not with_user
 
 
 async def test_emit_episode_extracted_after_md_write() -> None:

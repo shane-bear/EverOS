@@ -508,8 +508,25 @@ point. Both scores, and the reply format each config was measured with, are in
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `mode` | string | `"agent"` | Conversation mode: `chat` (user-memory only) or `agent` (user + agent memory). Requires restart. |
+| `inter_agent_episodes` | bool | `false` | Also extract episodes from conversations between assistants, in either mode. Requires restart. |
 | `session_lock_timeout_seconds` | float | `360.0` | Max wall-clock per add() / flush() invocation. |
 | `delete_wait_seconds` | float | `10.0` | How long a `/delete` by `session_id` waits for an add() in progress on that session; past it the deletion answers `503 SESSION_BUSY` and deletes nothing. |
+
+Set `inter_agent_episodes = true` in `[memorize]` or set
+`EVEROS_MEMORIZE__INTER_AGENT_EPISODES=true` to enable this for new
+extractions. This does not backfill existing MemCells. It can add boundary
+and episode model calls.
+
+Eligibility is checked **per MemCell**. If a user speaks, only user senders
+receive episodes as usual. Otherwise at least two assistants must contribute
+nonblank chat messages; tool calls and results do not count. Use distinct
+`sender_id` values, or supply a distinct, stable `sender_name` on every
+assistant message when sharing one ID. Names are resolved as for other
+messages, so changing a name under a shared ID can look like a second agent.
+
+The pipeline writes one copy per participating assistant ID (one copy for
+a shared ID). It keeps the original roles and excludes these episodes from
+user profile extraction.
 
 ### `[memorize.async_queue]`
 

@@ -309,9 +309,13 @@ message structure plus a stable `sender_id` for indexing.
 For `role: "user"`, this is the `user_id` the server will index the
 extracted memory under: markdown lands at
 `users/<sender_id>/episodes/...`, and `/search` / `/get` queries with
-`user_id: "<sender_id>"` reach it. For `role: "assistant"` or
-`"tool"`, the field is informational (the LLM sees it during
-extraction but it is not used as an indexing key).
+`user_id: "<sender_id>"` reach it. By default assistant turns do not own
+episodes. With [`[memorize] inter_agent_episodes`](configuration.md#memorize)
+enabled, a MemCell with no user and at least two assistant speakers also
+produces an episode under each speaking assistant's `sender_id`. Query these
+copies with the same `user_id` field. If assistants share one ID, give each
+a distinct, stable `sender_name` on every turn; only one copy is stored.
+Tool calls and results do not establish episode ownership.
 
 **`sender_name`** — Optional human-readable display name. Lets the LLM
 use a real name during extraction without changing the indexing key.

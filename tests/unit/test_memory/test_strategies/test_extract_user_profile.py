@@ -389,6 +389,34 @@ async def test_an_unfoldable_index_row_is_left_out(missing: dict[str, object]) -
     assert not deps.profile_batcher.is_marked(_scope(), "ep_x")
 
 
+async def test_agent_dialogue_cannot_ride_along_in_a_user_profile_batch() -> None:
+    deps = make_deps()
+    scope = _scope()
+    _seed_indexed(deps, scope, "ep_own", timestamp=_TS)
+    _seed_indexed(deps, scope, "ep_agents", timestamp=_TS + 1)
+    items = [
+        ChatMessage(
+            id=name,
+            role="assistant",
+            sender_id=scope.owner_id,
+            sender_name=name,
+            content="Check the build.",
+            timestamp=_TS + 1,
+        )
+        for name in ("agent-a", "agent-b")
+    ]
+    deps.stores.memcell.seed("mc_ep_agents", MemCell(items=items, timestamp=_TS + 1))
+
+    with _extractor(return_value=_algo_profile()) as extract:
+        await extract_user_profile(_own_event("ep_own"), deps)
+        # Also cover a replay that lacks the original episode event's flag.
+        await extract_user_profile(_own_event("ep_agents"), deps)
+
+    extract.assert_awaited_once()
+    assert len(_passed(extract)) == 1
+    assert "ep_own" in _passed(extract)[0]
+
+
 async def test_a_waiting_episode_whose_memcell_is_gone_is_left_out() -> None:
     deps = make_deps()
     _seed(deps, _scope())
