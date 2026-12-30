@@ -83,6 +83,7 @@ class HealthReport:
     disabled_features: list[str]
     cascade: CascadeHealthReport | None
     memorize_queue: QueueHealth | None
+    sqlite_write_ready: bool | None = None
 
 
 @dataclasses.dataclass(frozen=True)

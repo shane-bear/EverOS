@@ -72,6 +72,14 @@ It is `null` before the first call. A failed call updates the failure time,
 streak and exception class without exposing its message. A success clears the
 streak. Reading health neither calls the provider nor changes HTTP liveness.
 
+`sqlite_write_ready` tests one pooled system database connection with a
+short transaction: insert a unique synthetic sender, then roll back. `false`
+means the probe failed (including contention or timeout); defer new writes
+and check `sqlite.write_probe_failed` and `sqlite.storage_error` in the logs.
+`null` means no probe is wired. HTTP 200 still means the process is alive.
+This is not a commit, a guarantee about every connection, or an extraction
+test. Do not restart the server or replay an ambiguous add based on this flag.
+
 `/api/v2` is the canonical prefix, aligned with the EverOS Cloud API. Every
 business endpoint is **also** served under `/api/v1`, kept as a legacy
 compatibility alias: the two prefixes resolve to the same handlers with

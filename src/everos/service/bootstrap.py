@@ -494,6 +494,7 @@ def build_application(
             ),
             capabilities=capabilities,
             queue_health=memory.queue_health,
+            write_probe=database.probe_write,
         ),
         purge=purge,
         capabilities=capabilities,

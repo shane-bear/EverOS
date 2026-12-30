@@ -10,6 +10,9 @@ from __future__ import annotations
 
 __all__ = ["SqliteDatabase"]
 
+from uuid import uuid4
+
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from everos.config import SqliteSettings
@@ -17,6 +20,7 @@ from everos.core.observability.logging import get_logger
 from everos.infra.persistence.memory_root import MemoryRoot
 from everos.infra.persistence.sqlite._base.engine import create_system_engine
 from everos.infra.persistence.sqlite._base.session import create_session_factory
+from everos.infra.persistence.sqlite._tables.sender_name import SenderName
 from everos.infra.persistence.sqlite.schema import create_schema
 
 logger = get_logger(__name__)
@@ -52,6 +56,27 @@ class SqliteDatabase:
             The number of registered tables.
         """
         return await create_schema(self._engine)
+
+    async def probe_write(self) -> None:
+        """Exercise the same pooled database and table as /add, never commit.
+
+        A SELECT or a filesystem permission check cannot detect a connection
+        that SQLite itself considers read-only. Explicit BEGIN also makes the
+        rollback independent of the driver's implicit transaction policy.
+        """
+        async with self._engine.connect() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                await conn.execute(
+                    insert(SenderName).values(
+                        app_id="health",
+                        project_id="probe",
+                        sender_id=uuid4().hex,
+                        sender_name="probe",
+                    )
+                )
+            finally:
+                await conn.rollback()
 
     async def dispose(self) -> None:
         """Close every pooled connection. Idempotent; the engine stays usable."""

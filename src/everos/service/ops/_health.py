@@ -30,6 +30,7 @@ __all__ = [
     "queue_probe_failed",
 ]
 
+import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING
@@ -49,6 +50,20 @@ if TYPE_CHECKING:
 logger = get_logger("everos.service.ops")
 
 QueueHealthProbe = Callable[[], Awaitable[QueueHealth | None]]
+WriteProbe = Callable[[], Awaitable[None]]
+
+
+async def _write_ready(probe: WriteProbe | None) -> bool | None:
+    if probe is None:
+        return None
+    try:
+        async with asyncio.timeout(2):
+            await probe()
+    except Exception as exc:
+        # Driver exceptions can include SQL parameters; never echo them.
+        logger.warning("sqlite.write_probe_failed", error_type=type(exc).__name__)
+        return False
+    return True
 
 
 async def no_queue() -> QueueHealth | None:
@@ -62,6 +77,7 @@ async def health_report(
     capabilities: Capabilities,
     cascade: CascadeOrchestrator | None,
     queue_health: QueueHealthProbe,
+    write_probe: WriteProbe | None = None,
 ) -> HealthReport:
     """Provider flags, disabled features, and the cascade / queue blocks.
 
@@ -88,6 +104,7 @@ async def health_report(
         ),
         cascade=await _probe_cascade(cascade),
         memorize_queue=await _probe_queue(queue_health),
+        sqlite_write_ready=await _write_ready(write_probe),
     )
 
 

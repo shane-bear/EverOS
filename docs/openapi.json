@@ -5054,6 +5054,18 @@
           "llm_readiness": {
             "$ref": "#/components/schemas/LLMReadinessBlock"
           },
+          "sqlite_write_ready": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sqlite Write Ready",
+            "description": "System DB insert and rollback succeeded; null if not wired. False means defer writes, not restart. This does not test commit durability."
+          },
           "cascade": {
             "anyOf": [
               {
