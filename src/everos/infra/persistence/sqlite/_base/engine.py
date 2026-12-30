@@ -8,9 +8,12 @@ the engine's underlying sync engine for that purpose.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import suppress
 from pathlib import Path
+from time import monotonic
 
-from sqlalchemy import event
+from sqlalchemy import ExceptionContext, event
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from everos.config import SqliteSettings
@@ -76,10 +79,65 @@ def create_system_engine(
         pool_pre_ping=sqlite_settings.pool_pre_ping,
     )
 
+    _register_storage_diagnostics(engine, db_path)
     _register_parent_dir_listener(engine, db_path)
     _register_pragma_listener(engine, sqlite_settings)
     _register_pool_saturation_listener(engine, sqlite_settings)
     return engine
+
+
+def _file_state(path: Path) -> dict[str, int]:
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return {"errno": exc.errno or 0}
+    return {
+        "device": st.st_dev,
+        "inode": st.st_ino,
+        "mode": st.st_mode & 0o777,
+        "uid": st.st_uid,
+        "gid": st.st_gid,
+        "bytes": st.st_size,
+        "ctime_ns": st.st_ctime_ns,
+    }
+
+
+def _register_storage_diagnostics(engine: AsyncEngine, db_path: Path) -> None:
+    """Sample storage errors per engine/code, never SQL, paths or parameters."""
+    last: dict[int, float] = {}
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _opened(_connection, record) -> None:  # type: ignore[no-untyped-def]
+        record.info["opened_at"] = monotonic()
+        record.info["opened_file"] = _file_state(db_path)
+
+    @event.listens_for(engine.sync_engine, "handle_error")
+    def _diagnose(ctx: ExceptionContext) -> None:
+        exc = ctx.original_exception
+        if not isinstance(exc, sqlite3.OperationalError):
+            return
+        # Diagnostics must never replace the original exception. A queue sweep
+        # may hit the same failure multiple times a second for hours.
+        with suppress(Exception):
+            code = getattr(exc, "sqlite_errorcode", -1)
+            now = monotonic()
+            if code in last and now - last[code] < 60:
+                return
+            last[code] = now
+            conn = ctx.connection
+            info = conn.info if conn is not None and not conn.invalidated else {}
+            logger.error(
+                "sqlite.storage_error",
+                sqlite_code=code,
+                sqlite_name=getattr(exc, "sqlite_errorname", None),
+                connection_age_s=round(now - info.get("opened_at", now), 3),
+                opened_file=info.get("opened_file"),
+                pool=engine.pool.status(),
+                directory=_file_state(db_path.parent),
+                database=_file_state(db_path),
+                wal=_file_state(Path(f"{db_path}-wal")),
+                shm=_file_state(Path(f"{db_path}-shm")),
+            )
 
 
 def _register_parent_dir_listener(engine: AsyncEngine, db_path: Path) -> None:

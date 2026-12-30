@@ -18,11 +18,17 @@ when the route itself was changed to ``embed=False``.
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any
 
+from structlog.testing import capture_logs
+
+from everos.config import SqliteSettings
 from everos.entrypoints.api.routes import health as health_route
+from everos.infra.persistence import MemoryRoot
+from everos.infra.persistence.sqlite import SqliteDatabase
 from tests.fakes import make_application
-from tests.fakes.application import _ALL_CAPABILITIES
+from tests.fakes.application import _ALL_CAPABILITIES, make_ops
 
 # Everything the route reads except the one field under test is pinned off.
 _NEUTRAL = dataclasses.replace(
@@ -61,3 +67,34 @@ async def test_embed_follows_the_probe_not_the_capability() -> None:
     source says yes, the probe says no, and the route has to follow the probe.
     """
     assert await _embed_from_the_route(probed=False, embedding=True) is False
+
+
+async def test_write_readiness_tracks_the_live_pool_without_committing(
+    tmp_path: Path,
+) -> None:
+    db = SqliteDatabase(MemoryRoot(tmp_path), SqliteSettings(pool_size=1))
+    app = make_application(ops=make_ops(write_probe=db.probe_write))
+    try:
+        await db.create_schema()
+        assert (await health_route.health(app)).sqlite_write_ready is True
+        async with db.engine.connect() as conn:
+            result = await conn.exec_driver_sql("SELECT count(*) FROM sender_name")
+            assert result.scalar() == 0
+            await conn.exec_driver_sql("PRAGMA query_only=ON")
+        with capture_logs() as logs:
+            for _ in range(2):
+                response = await health_route.health(app)
+                assert response.status == "ok"
+                assert response.sqlite_write_ready is False
+        errors = [row for row in logs if row["event"] == "sqlite.storage_error"]
+        assert len(errors) == 1
+        assert errors[0]["sqlite_name"] == "SQLITE_READONLY"
+        assert errors[0]["sqlite_code"] == 8
+        assert errors[0]["database"]["inode"] == errors[0]["opened_file"]["inode"]
+        assert "pool" in errors[0] and "wal" in errors[0] and "shm" in errors[0]
+        assert str(tmp_path) not in str(errors)
+        async with db.engine.connect() as conn:
+            await conn.exec_driver_sql("PRAGMA query_only=OFF")
+        assert (await health_route.health(app)).sqlite_write_ready is True
+    finally:
+        await db.dispose()

@@ -43,6 +43,7 @@ async def health(app: ApplicationDep) -> HealthResponse:
         pid=os.getpid(),
         capabilities=HealthCapabilities(**dataclasses.asdict(report.providers)),
         disabled_features=report.disabled_features,
+        sqlite_write_ready=report.sqlite_write_ready,
         llm_readiness=LLMReadinessBlock(**dataclasses.asdict(app.llm_readiness)),
         cascade=(
             None

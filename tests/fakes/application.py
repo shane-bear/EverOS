@@ -609,6 +609,7 @@ def make_ops(
     capabilities: Capabilities = _ALL_CAPABILITIES,
     probed: bool = False,
     queue_health: Callable[[], Awaitable[QueueHealth | None]] | None = None,
+    write_probe: Callable[[], Awaitable[None]] | None = None,
     ome_lock: Any = None,
 ) -> OpsService:
     """A real :class:`OpsService` over only the collaborators a test passes.
@@ -625,6 +626,7 @@ def make_ops(
         settings=load_settings(),
         root=None,  # type: ignore[arg-type] - unused by the server-side paths
         admin=StubAdmin([], probed=probed),  # type: ignore[arg-type]
+        write_probe=write_probe,
         cascade=cascade,
         run_cascade=cascade is not None,
         engine=engine,

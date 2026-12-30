@@ -133,6 +133,11 @@ class HealthResponse(BaseModel):
     capabilities: HealthCapabilities
     disabled_features: list[str]
     llm_readiness: LLMReadinessBlock
+    sqlite_write_ready: bool | None = Field(
+        default=None,
+        description="System DB insert and rollback succeeded; null if not wired. "
+        "False means defer writes, not restart. This does not test commit durability.",
+    )
     cascade: CascadeHealthBlock | None = None
     """Present while the started application runs the cascade; ``None``
     otherwise (disabled, or the application was never started)."""
